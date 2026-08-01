@@ -130,6 +130,11 @@ The printed `page` is nullable in the source.
 - vol/page attribution has **never been verified against an external source**; no
   reachable digitisation shares this edition's pagination. Internal consistency passes.
 - Redistribution licensing is unresolved. See `corpus/sources.md`.
+- The Phase 3 audit's **React-correctness auditor crashed mid-run**, so component state
+  is the one area that was never independently reviewed. Two state bugs were found by
+  other auditors and fixed; there may be more.
+- `aria-modal` dialogs use a JS focus trap rather than `inert` on the shell. Works, but
+  `inert` would be the stronger guarantee.
 - Root resolution is **73% top-1** on a hard hand-built set, with the correct root
   present in the candidate list 36/37 times. The residual misses are one class:
   normalization folds أ/إ/آ → ا, so hamzated روots like نأم collapse onto نام and

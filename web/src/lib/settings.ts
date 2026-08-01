@@ -37,6 +37,28 @@ function read(): Settings {
   }
 }
 
+/**
+ * Toggle one dictionary in a selection where **empty means "all"**.
+ *
+ * Shared because the settings sheet had its own version that skipped the first step:
+ * it never materialised the implicit "all" set, so clicking a chip left that chip's
+ * own `aria-pressed` unchanged and silently deselected a *different* dictionary.
+ */
+export function toggleDictionary(
+  current: string[],
+  all: string[],
+  slug: string,
+): string[] {
+  const base = current.length ? current : all;
+  const next = base.includes(slug) ? base.filter((s) => s !== slug) : [...base, slug];
+  // Collapse back to the "all" sentinel so the two representations stay canonical.
+  return next.length === all.length ? [] : next;
+}
+
+/** Whether `slug` is selected, honouring the empty-means-all convention. */
+export const isDictionaryOn = (current: string[], slug: string): boolean =>
+  current.length === 0 || current.includes(slug);
+
 export function useSettings() {
   const [settings, setSettings] = useState<Settings>(read);
 

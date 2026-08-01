@@ -17,7 +17,7 @@
   --paper-sunk: #f3ece0;
   --ink: #221e1a;
   --ink-soft: #5c5348;
-  --ink-faint: #8b8073;
+  --ink-faint: #6f6558;
   --rule: #e3dbcb;
   --rule-strong: #cbc0aa;
   --madder: #8c2f1d;
@@ -53,7 +53,7 @@
     --paper-sunk: #110e0b;
     --ink: #e8e1d4;
     --ink-soft: #a79c8a;
-    --ink-faint: #7a7061;
+    --ink-faint: #928677;
     --rule: #2e2820;
     --rule-strong: #443c30;
     --madder: #d97757;
@@ -67,7 +67,7 @@
 :root[data-theme="light"] {
   color-scheme: light;
   --paper: #fbf7ef; --paper-raised: #fffdf8; --paper-sunk: #f3ece0;
-  --ink: #221e1a; --ink-soft: #5c5348; --ink-faint: #8b8073;
+  --ink: #221e1a; --ink-soft: #5c5348; --ink-faint: #6f6558;
   --rule: #e3dbcb; --rule-strong: #cbc0aa;
   --madder: #8c2f1d; --madder-soft: #a8543f; --ochre: #a67c3d; --focus: #2f5d62;
   --scrim: rgba(34, 30, 26, 0.42);
@@ -75,7 +75,7 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
   --paper: #16130f; --paper-raised: #1e1a15; --paper-sunk: #110e0b;
-  --ink: #e8e1d4; --ink-soft: #a79c8a; --ink-faint: #7a7061;
+  --ink: #e8e1d4; --ink-soft: #a79c8a; --ink-faint: #928677;
   --rule: #2e2820; --rule-strong: #443c30;
   --madder: #d97757; --madder-soft: #b9634b; --ochre: #c79a55; --focus: #6fa8ae;
   --scrim: rgba(0, 0, 0, 0.62);
@@ -188,13 +188,28 @@ button { font: inherit; color: inherit; cursor: pointer; }
 
 .search__clear {
   border: 0; background: transparent; color: var(--ink-faint);
-  padding: var(--sp-2); line-height: 1; min-width: 32px;
+  padding: var(--sp-2); line-height: 1;
+  min-width: 44px; min-height: 44px;
 }
 .search__clear:hover { color: var(--madder); }
 
 .modes {
   display: flex; flex-shrink: 0;
-  border: 1px solid var(--rule-strong); border-radius: var(--radius); overflow: hidden;
+  border: 1px solid var(--rule-strong); border-radius: var(--radius);
+  /* NOT overflow:hidden. With the field refusing to shrink, hidden silently ate the
+     third mode button — at 390px نص was 16px wide and elementFromPoint returned null;
+     at 320px two of three were off-screen with no way to scroll to them. */
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.modes::-webkit-scrollbar { display: none; }
+
+/* Below ~26rem give the mode group its own row rather than fighting for width. */
+@media (max-width: 26rem) {
+  .search { flex-wrap: wrap; }
+  .search__field { flex: 1 1 100%; }
+  .modes { flex: 1 1 100%; }
+  .modes__btn { flex: 1; }
 }
 .modes__btn {
   border: 0; background: var(--paper-raised); color: var(--ink-soft);
@@ -220,7 +235,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
   display: inline-flex; align-items: center; gap: var(--sp-2);
   border: 1px solid var(--rule-strong); border-radius: 999px;
   background: transparent; color: var(--ink-soft);
-  padding: 0.4rem var(--sp-3); min-height: 36px;
+  padding: 0.5rem var(--sp-3); min-height: 44px;
   font-size: 0.8rem; white-space: nowrap;
   transition: all 140ms var(--ease);
 }
@@ -233,9 +248,16 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .chip__year { font-size: 0.7rem; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
 .chip[aria-pressed="true"] .chip__year { color: var(--madder-soft); }
 
-.chip--root { font-family: "Amiri", serif; font-size: var(--step-1); padding-block: 0.3rem; }
+.chip--root { font-family: "Amiri", serif; font-size: var(--step-1); min-height: 44px; }
 .chip--root .chip__meta { font-family: "Spectral", serif; font-size: 0.65rem; color: var(--ink-faint); }
-.chip--unattested { opacity: 0.55; font-style: italic; }
+.chip--unattested {
+  /* Signalled with a dashed border and italics rather than opacity: this is an
+     enabled control, so the WCAG incidental-text exemption does not apply and
+     opacity:0.55 put its label at 2.51:1 and its score at 1.88:1. */
+  font-style: italic;
+  border-style: dashed;
+  color: var(--ink-faint);
+}
 
 .chiplabel {
   font-size: 0.68rem; letter-spacing: 0.16em; text-transform: uppercase;
@@ -314,17 +336,24 @@ button { font: inherit; color: inherit; cursor: pointer; }
   line-height: 2.05;
   color: var(--ink);
   max-width: var(--measure);
-  text-align: justify;
-  text-justify: inter-word;
+  /* Not justified. No shipping browser does kashida justification, so the only lever
+     is the word space: measured up to 4.95x the natural space at 320px, with 132 of
+     243 lines over 1.5x. Arabic's cursive baseline does not produce the ragged edge
+     justification exists to fix. */
+  text-align: start;
   hyphens: none;
   white-space: pre-wrap;
   overflow-wrap: break-word;
 }
 
-.entry__body--clipped {
+.entry__body--capped {
   position: relative;
   max-height: 15.5rem;
   overflow: hidden;
+}
+
+/* Applied only when the text MEASURABLY overflows its cap. */
+.entry__body--clipped {
   /* Fade rather than a hard cut, so it reads as continuing text. */
   -webkit-mask-image: linear-gradient(#000 60%, transparent 100%);
   mask-image: linear-gradient(#000 60%, transparent 100%);
@@ -466,4 +495,48 @@ button { font: inherit; color: inherit; cursor: pointer; }
   font-family: "Noto Nastaliq Urdu", "Amiri", serif;
   line-height: 2.6;
   font-size: 1.05rem;
+}
+
+
+/* ── Bidi ────────────────────────────────────────────────────────────────── */
+
+/* Latin text inside a dir="rtl" document needs isolating or the bidi algorithm
+   reorders it against neighbouring Arabic: the empty-state hint rendered as
+   ".searched at once and shown oldest first", with the full stop at the wrong end.
+   `unicode-bidi: isolate` is what actually fixes it; direction alone does not. */
+.ltr {
+  direction: ltr;
+  unicode-bidi: isolate;
+  text-align: left;
+}
+
+/* For a genuinely mixed sentence, isolate each run instead of the whole block. */
+bdi { unicode-bidi: isolate; }
+
+/* Anchor scrolling clear of the sticky masthead. */
+html { scroll-padding-top: 12rem; }
+
+
+/* ── A11y and status ─────────────────────────────────────────────────────── */
+
+/* Announced but not shown: the search self-fires 220ms after typing with no submit
+   event, so a screen-reader user otherwise gets no signal that anything happened. */
+.sr-only {
+  position: absolute;
+  width: 1px; height: 1px;
+  padding: 0; margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.banner {
+  margin: 0 0 var(--sp-4);
+  padding: var(--sp-3) var(--sp-4);
+  background: var(--paper-sunk);
+  border-inline-start: 2px solid var(--ochre);
+  border-radius: var(--radius);
+  font-size: 0.85rem;
+  color: var(--ink-soft);
 }

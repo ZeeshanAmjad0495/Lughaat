@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ApiError,
   getEntry,
@@ -22,6 +22,8 @@ function Folio({ entry }: { entry: EntryHit }) {
 }
 
 function Entry({ entry, lang }: { entry: EntryHit; lang: Lang }) {
+  const alive = useRef(true);
+  useEffect(() => () => { alive.current = false; }, []);
   const [full, setFull] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -30,8 +32,25 @@ function Entry({ entry, lang }: { entry: EntryHit; lang: Lang }) {
   const [translating, setTranslating] = useState(false);
   const [cached, setCached] = useState(false);
 
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const [overflows, setOverflows] = useState(false);
+
   const long = entry.body_chars > COLLAPSE_OVER;
   const text = open && full ? full : entry.preview;
+
+  // Measure rather than infer. body_chars counts the WHOLE article, but search returns
+  // only a 320-character preview, so an 11,820-char entry often renders a preview that
+  // fits well inside the 248px cap — and still got masked, fading its last legible line
+  // to nothing with no content beneath it.
+  useLayoutEffect(() => {
+    const el = bodyRef.current;
+    if (!el) return;
+    const measure = () => setOverflows(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [text, open]);
 
   const toggle = useCallback(async () => {
     if (open) {
@@ -108,7 +127,10 @@ function Entry({ entry, lang }: { entry: EntryHit; lang: Lang }) {
       </header>
 
       <div
-        className={`entry__body${long && !open ? " entry__body--clipped" : ""}`}
+        ref={bodyRef}
+        className={`entry__body${!open ? " entry__body--capped" : ""}${
+          !open && overflows ? " entry__body--clipped" : ""
+        }`}
         lang="ar"
         dir="rtl"
       >
@@ -116,7 +138,7 @@ function Entry({ entry, lang }: { entry: EntryHit; lang: Lang }) {
       </div>
 
       <div className="entry__actions">
-        {long && (
+        {(long || overflows) && (
           <button className="action" onClick={toggle} disabled={busy} aria-expanded={open}>
             {busy
               ? "…"
@@ -134,7 +156,9 @@ function Entry({ entry, lang }: { entry: EntryHit; lang: Lang }) {
         </button>
       </div>
 
-      {error && <p className="note note--error note__hint">{error}</p>}
+      {error && (
+        <p className="note note--error note__hint ltr" role="alert">{error}</p>
+      )}
 
       {(translation || translating) && (
         <div className="translation">
