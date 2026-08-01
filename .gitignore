@@ -1,1 +1,26 @@
 .env
+
+# Raw corpus dumps are large (~56 MB) and exactly reproducible:
+#   python3 -m ingest.turath <book_id> corpus/<slug>/raw.json
+# Provenance and SHA-256 for every file live in corpus/sources.md and
+# corpus/_provenance.json, both of which ARE tracked. Keeping the blobs out of git
+# avoids a permanently bloated clone.
+corpus/*/raw.json
+corpus/*/*.part
+
+# Built artefacts
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+__pycache__/
+.venv/
+node_modules/
+dist/
+
+# Web
+web/node_modules/
+web/dist/
+web/dev-dist/
+web/.playwright-mcp/
+.playwright-mcp/
