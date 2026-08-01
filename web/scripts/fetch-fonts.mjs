@@ -26,6 +26,10 @@ const FAMILIES = [
   { name: "Amiri", css: "family=Amiri:wght@400;700", keep: ["arabic", "latin"] },
   // Latin chrome only: dictionary titles in transliteration, buttons, metadata.
   { name: "Spectral", css: "family=Spectral:wght@400;600", keep: ["latin"] },
+  // Urdu translations only. Nastaliq is a large face and most readers never switch
+  // to Urdu, so it is deliberately excluded from the service worker precache
+  // (see globIgnores in vite.config.ts) and fetched on first use.
+  { name: "NotoNastaliqUrdu", css: "family=Noto+Nastaliq+Urdu:wght@400", keep: ["arabic"] },
 ];
 
 const BLOCK = /\/\*\s*([\w-\[\]]+)\s*\*\/\s*@font-face\s*\{([^}]+)\}/g;

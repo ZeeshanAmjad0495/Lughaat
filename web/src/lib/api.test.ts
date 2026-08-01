@@ -43,8 +43,52 @@ describe("api client", () => {
     await expect(getEntry(1)).rejects.toBeInstanceOf(ApiError);
   });
 
-  it("reports a missing translation endpoint as 404, not a crash", async () => {
+  it("reports a missing entry as 404, not a crash", async () => {
     vi.stubGlobal("fetch", () => Promise.resolve(new Response("", { status: 404 })));
-    await expect(translate(1, "en")).rejects.toMatchObject({ status: 404 });
+    await expect(translate(1, "en", () => {})).rejects.toMatchObject({ status: 404 });
+  });
+
+  it("parses streamed SSE events in order", async () => {
+    const sse =
+      'data: {"type":"start","lang":"en","model":"m","source_chars":9}\n\n' +
+      'data: {"type":"delta","text":"Hel"}\n\n' +
+      'data: {"type":"delta","text":"lo"}\n\n' +
+      'data: {"type":"done","cached":false,"chars":5}\n\n';
+    vi.stubGlobal("fetch", () =>
+      Promise.resolve(new Response(sse, {
+        status: 200, headers: { "content-type": "text/event-stream" },
+      })));
+    const seen: string[] = [];
+    let text = "";
+    await translate(1, "en", (e) => {
+      seen.push(e.type);
+      if (e.type === "delta") text += e.text;
+    });
+    expect(seen).toEqual(["start", "delta", "delta", "done"]);
+    expect(text).toBe("Hello");
+  });
+
+  it("survives an event split across chunk boundaries", async () => {
+    // A network chunk can land mid-event; the parser must buffer the remainder.
+    const stream = new ReadableStream({
+      start(c) {
+        const enc = new TextEncoder();
+        c.enqueue(enc.encode('data: {"type":"delta","te'));
+        c.enqueue(enc.encode('xt":"ab"}\n\ndata: {"type":"done","cached":true,"chars":2}\n\n'));
+        c.close();
+      },
+    });
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response(stream, { status: 200 })));
+    const seen: string[] = [];
+    await translate(1, "en", (e) => { if (e.type === "delta") seen.push(e.text); });
+    expect(seen).toEqual(["ab"]);
+  });
+
+  it("ignores a malformed event instead of aborting the stream", async () => {
+    const sse = 'data: {broken\n\ndata: {"type":"delta","text":"ok"}\n\n';
+    vi.stubGlobal("fetch", () => Promise.resolve(new Response(sse, { status: 200 })));
+    const seen: string[] = [];
+    await translate(1, "en", (e) => { if (e.type === "delta") seen.push(e.text); });
+    expect(seen).toEqual(["ok"]);
   });
 });

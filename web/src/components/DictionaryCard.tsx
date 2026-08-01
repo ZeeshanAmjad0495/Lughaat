@@ -28,6 +28,7 @@ function Entry({ entry, lang }: { entry: EntryHit; lang: Lang }) {
   const [error, setError] = useState<string | null>(null);
   const [translation, setTranslation] = useState<string | null>(null);
   const [translating, setTranslating] = useState(false);
+  const [cached, setCached] = useState(false);
 
   const long = entry.body_chars > COLLAPSE_OVER;
   const text = open && full ? full : entry.preview;
@@ -58,13 +59,35 @@ function Entry({ entry, lang }: { entry: EntryHit; lang: Lang }) {
   const onTranslate = useCallback(async () => {
     setTranslating(true);
     setError(null);
+    setTranslation("");
+    setCached(false);
     try {
-      const res = await translate(entry.id, lang);
-      setTranslation(res.text);
+      await translate(entry.id, lang, (e) => {
+        switch (e.type) {
+          case "cached":
+            setTranslation(e.text);
+            setCached(true);
+            break;
+          case "delta":
+            // Append rather than replace: the provider can take the better part of a
+            // minute before its first token, so this is the whole point of streaming.
+            setTranslation((prev) => (prev ?? "") + e.text);
+            break;
+          case "warning":
+            setError(e.message);
+            break;
+          case "error":
+            setError(e.message);
+            break;
+          case "done":
+            setTranslating(false);
+            break;
+        }
+      });
     } catch (e) {
       setError(
         e instanceof ApiError && e.status === 404
-          ? "Translation arrives in Phase 4 — the endpoint is not built yet."
+          ? "This entry no longer exists."
           : e instanceof Error
             ? e.message
             : "translation failed",
@@ -113,14 +136,22 @@ function Entry({ entry, lang }: { entry: EntryHit; lang: Lang }) {
 
       {error && <p className="note note--error note__hint">{error}</p>}
 
-      {translation && (
+      {(translation || translating) && (
         <div className="translation">
           <div className="translation__label">
             {lang === "en" ? "English" : "اردو"}
+            {cached && <span className="translation__badge">محفوظ · cached</span>}
+            {translating && <span className="translation__badge">…</span>}
           </div>
           <div className="translation__text" lang={lang} dir={lang === "en" ? "ltr" : "rtl"}>
             {translation}
+            {translating && <span className="caret" aria-hidden="true" />}
           </div>
+          {translating && !translation && (
+            <p className="field__hint">
+              الترجمة قيد الإنشاء… first tokens can take up to a minute.
+            </p>
+          )}
         </div>
       )}
     </article>

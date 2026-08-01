@@ -9,8 +9,10 @@ database.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -18,10 +20,18 @@ from typing import Literal
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi import Path as FPath
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 
 from lughat.analyzer.camel import CamelAnalyzer
 from lughat.analyzer.corpus import CorpusAnalyzer
 from lughat.search import get_entry, list_dictionaries, search
+from lughat.translate import (
+    SYSTEM_PROMPTS,
+    DeepSeekTranslator,
+    TranslationError,
+    join_stream,
+    load_config,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = Path(os.environ.get("LUGHAT_DB", ROOT / "lughat.sqlite"))
@@ -70,6 +80,20 @@ def _check_schema(conn: sqlite3.Connection, path: Path) -> None:
         )
 
 
+def _connect_rw(path: Path) -> sqlite3.Connection:
+    """A second, writable connection — used only for `translations`.
+
+    The corpus connection stays read-only so no request path can mutate parsed
+    entries. Translations are the one thing the API writes, so they get their own
+    connection rather than downgrading that guarantee. WAL mode (set at build time)
+    allows this reader/writer pair to coexist.
+    """
+    conn = sqlite3.connect(path, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000")
+    return conn
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # The CALIMA database costs ~1s and ~390 MB resident. Load it once, here — never
@@ -86,7 +110,13 @@ async def lifespan(app: FastAPI):
     _check_schema(conn, DB_PATH)
     state["conn"] = conn
     state["corpus"] = CorpusAnalyzer(conn)
+    state["conn_rw"] = _connect_rw(DB_PATH)
+    state["write_lock"] = threading.Lock()
+    cfg = load_config()
+    state["translator"] = DeepSeekTranslator(cfg)
+    state["translator_configured"] = cfg.configured
     yield
+    state["conn_rw"].close()
     conn.close()
     state.clear()
 
@@ -125,6 +155,12 @@ def health(conn: sqlite3.Connection = Depends(db)) -> dict:
         "analyzers": {
             "camel": state["camel"].status if "camel" in state else "not loaded",
             "corpus": state["corpus"].status if "corpus" in state else "not loaded",
+        },
+        "translation": {
+            "configured": bool(state.get("translator_configured")),
+            "model": state["translator"].model if "translator" in state else None,
+            "languages": sorted(SYSTEM_PROMPTS),
+            "cached": conn.execute("SELECT count(*) FROM translations").fetchone()[0],
         },
     }
 
@@ -166,4 +202,95 @@ def entry(
     row = get_entry(conn, entry_id)
     if row is None:
         raise HTTPException(404, f"no entry {entry_id}")
+    row["translations"] = {
+        r["lang"]: {"text": r["text"], "model": r["model"], "created_at": r["created_at"]}
+        for r in conn.execute(
+            "SELECT lang, text, model, created_at FROM translations WHERE entry_id = ?",
+            (entry_id,),
+        )
+    }
     return row
+
+
+def _cached_translation(conn: sqlite3.Connection, entry_id: int, lang: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT text, model, created_at FROM translations WHERE entry_id = ? AND lang = ?",
+        (entry_id, lang),
+    ).fetchone()
+
+
+def _sse(event: dict) -> str:
+    return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+
+@app.post("/entry/{entry_id}/translate")
+async def translate_entry(
+    entry_id: int = FPath(..., ge=1, le=2**63 - 1),
+    lang: Literal["en", "ur"] = Query("en"),
+    conn: sqlite3.Connection = Depends(db),
+) -> StreamingResponse:
+    """Translate one entry, streaming the result as it generates.
+
+    Server-sent events rather than a plain chunked body: the client needs to tell a
+    cache hit from a fresh generation, and needs a terminal event it can distinguish
+    from a truncated connection.
+
+    Never calls the provider twice for the same (entry, language) — a cached row is
+    returned whole and immediately. The corpus is immutable, so a translation cannot
+    go stale.
+    """
+    row = get_entry(conn, entry_id)
+    if row is None:
+        raise HTTPException(404, f"no entry {entry_id}")
+
+    cached = _cached_translation(conn, entry_id, lang)
+    translator: DeepSeekTranslator = state["translator"]
+    body: str = row["body"]
+
+    async def events():
+        if cached is not None:
+            yield _sse({
+                "type": "cached", "lang": lang, "text": cached["text"],
+                "model": cached["model"], "created_at": cached["created_at"],
+            })
+            yield _sse({"type": "done", "cached": True, "chars": len(cached["text"])})
+            return
+
+        pieces: list[str] = []
+        try:
+            yield _sse({"type": "start", "lang": lang, "model": translator.model,
+                        "source_chars": len(body)})
+            async for piece in translator.stream(body, lang):
+                pieces.append(piece)
+                yield _sse({"type": "delta", "text": piece})
+        except TranslationError as exc:
+            # Deliberately not cached: a failed generation must not poison the entry.
+            yield _sse({"type": "error", "message": str(exc)})
+            return
+
+        text = join_stream(pieces)
+        if not text:
+            yield _sse({"type": "error", "message": "the provider returned nothing"})
+            return
+
+        try:
+            with state["write_lock"]:
+                state["conn_rw"].execute(
+                    """INSERT OR REPLACE INTO translations (entry_id, lang, model, text)
+                       VALUES (?, ?, ?, ?)""",
+                    (entry_id, lang, translator.model, text),
+                )
+                state["conn_rw"].commit()
+        except sqlite3.Error as exc:
+            # The translation is still good; only persistence failed. Say so rather
+            # than discarding what the reader is already looking at.
+            yield _sse({"type": "warning", "message": f"could not cache: {exc}"})
+
+        yield _sse({"type": "done", "cached": False, "chars": len(text),
+                    "model": translator.model})
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )

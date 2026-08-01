@@ -4,8 +4,8 @@ Personal Arabic dictionary aggregator. One search box: type an Arabic word in an
 form, get the full entry for its root from every dictionary in the corpus, side by
 side, with on-demand translation.
 
-Status: **Phases 0-3 complete for two dictionaries.** Corpus ingested, parsed,
-searchable over HTTP, and readable in an installable PWA.
+Status: **Phases 0-4 complete for two dictionaries.** Corpus ingested, parsed,
+searchable over HTTP, readable in an installable PWA, and translatable on demand.
 
 ## Quick start
 
@@ -18,12 +18,12 @@ python3 -m ingest.build                                    # parse + build lugha
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/uvicorn api.main:app --reload                    # http://localhost:8000/docs
 
-.venv/bin/python -m unittest discover -s tests             # 127 tests
+.venv/bin/python -m unittest discover -s tests             # 153 tests
 
 # Web PWA — proxies /search, /entry, /dictionaries to the API
 cd web && npm install
 npm run dev                                                # http://localhost:5173
-npm test                                                   # 37 tests
+npm test                                                   # 40 tests
 ```
 
 Phases 0-1 need no third-party packages at all: Python 3.11+ and its bundled `sqlite3`
@@ -45,6 +45,7 @@ Phases 0-1 need no third-party packages at all: Python 3.11+ and its bundled `sq
 | `lughat/analyzer/corpus.py` | Root lookup from our own corpus — the offline path |
 | `lughat/search.py` | Search pipeline: normalize → analyse → group by dictionary |
 | `api/main.py` | FastAPI app: `/search`, `/entry/{id}`, `/dictionaries`, `/health` |
+| `lughat/translate.py` | DeepSeek streaming client, prompts, chunking |
 | `web/src/App.tsx` | Single-page reader: search, chips, chronological results |
 | `web/src/lib/normalize.ts` | TypeScript half of the normalization contract |
 | `web/src/components/` | `DictionaryCard`, `SettingsSheet` |
@@ -148,7 +149,8 @@ The printed `page` is nullable in the source.
 | `GET /search?q=&dicts=&mode=&limit=&offset=` | `mode` = `root` (default) / `headword` / `fulltext` |
 | `GET /entry/{id}` | Full body plus that page's editorial apparatus |
 | `GET /dictionaries` | Chronological, with entry counts |
-| `GET /health` | Entry count and analyzer status |
+| `GET /health` | Entry count, analyzer status, translation config |
+| `POST /entry/{id}/translate?lang=en\|ur` | Server-sent events; cached after the first call |
 
 **Counting:** `returned` is how many rows are in the payload; `matched` is how many
 exist. They are separate fields because conflating them hid truncation — 10,649 matches
@@ -182,12 +184,32 @@ Headwords are rubricated in madder, following the manuscript convention.
 - Dark mode via `prefers-color-scheme` plus a manual override, `prefers-reduced-motion`
   respected, 44px touch targets, 16px minimum input size (below that iOS zooms).
 
+## Translation
+
+`POST /entry/{id}/translate?lang=en|ur` streams server-sent events: `start`, many
+`delta`, then `done` — or a single `cached` event when the translation already exists.
+
+- **Cached permanently.** `translations` is keyed `(entry_id, lang)`, so the provider is
+  never called twice for the same pair. Measured: 45.4 s cold, **0.09 s** warm. The
+  corpus is immutable, so a translation cannot go stale.
+- **A failed generation is deliberately not cached** — one provider hiccup must not
+  poison an entry for good.
+- **Chunked at ~3,000 words** on paragraph boundaries. An over-long paragraph is sent
+  whole rather than cut, because splitting inside one separates a quoted verse from the
+  prose introducing it.
+- **Streamed** because first-token latency against `deepseek-v4-flash` measured ~45-56 s.
+  Without streaming that is a dead spinner; with it, prose arrives as it generates.
+- The prompt requires shawāhid reproduced in the original Arabic followed by a
+  translation, technical terms transliterated with a one-time gloss, transmitter names
+  left transliterated, and no commentary. Verified against a real entry.
+- The key lives in `.env` (gitignored) and never leaves the server. Both clients call
+  the API.
+
+Urdu renders in Noto Nastaliq Urdu, fetched on demand and deliberately excluded from the
+service-worker precache — most readers never switch to Urdu and it is 156 KB.
+
 ## Next
 
-Phase 4: translation via DeepSeek, cached in `translations`. The Translate button is
-already wired to `POST /entry/{id}/translate` and reports the missing endpoint plainly,
-so the backend lights it up with no frontend change.
-
-Then the Expo app. `web/src/lib/normalize.ts` is already the shared contract — it
-passes the same golden fixture as the Python implementation, which is what makes
-offline search safe to build.
+The Expo app. `web/src/lib/normalize.ts` is already the shared contract — it passes the
+same golden fixture as the Python implementation, which is what makes offline search
+safe to build.

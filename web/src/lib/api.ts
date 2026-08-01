@@ -117,13 +117,61 @@ export const getDictionaries = (signal?: AbortSignal) =>
 export const getEntry = (id: number, signal?: AbortSignal) =>
   get<FullEntry>(`/entry/${id}`, signal);
 
+export type TranslateEvent =
+  | { type: "start"; lang: Lang; model: string; source_chars: number }
+  | { type: "cached"; lang: Lang; text: string; model: string; created_at: string }
+  | { type: "delta"; text: string }
+  | { type: "warning"; message: string }
+  | { type: "error"; message: string }
+  | { type: "done"; cached: boolean; chars: number; model?: string };
+
 /**
- * Translation is Phase 4. The endpoint does not exist yet, so this will 404 — the UI
- * reports that plainly rather than pretending the button is broken. When the backend
- * lands, this starts working with no change here.
+ * Stream a translation, calling `onEvent` for each server-sent event.
+ *
+ * Entries run to tens of thousands of characters and the provider can take the better
+ * part of a minute before its first token, so the reader watches prose arrive rather
+ * than a spinner. A cached translation arrives as a single `cached` event instead.
+ *
+ * Parsed by hand rather than with EventSource, which only does GET and cannot be
+ * aborted cleanly.
  */
-export async function translate(id: number, lang: Lang, signal?: AbortSignal) {
-  const res = await fetch(`/entry/${id}/translate?lang=${lang}`, { method: "POST", signal });
-  if (!res.ok) throw new ApiError(res.status, `translation unavailable (${res.status})`);
-  return (await res.json()) as { text: string; lang: Lang; model: string; cached: boolean };
+export async function translate(
+  id: number,
+  lang: Lang,
+  onEvent: (e: TranslateEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await fetch(`/entry/${id}/translate?lang=${lang}`, {
+    method: "POST",
+    headers: { accept: "text/event-stream" },
+    signal,
+  });
+  if (!res.ok || !res.body) {
+    throw new ApiError(res.status, `translation unavailable (${res.status})`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    // Events are separated by a blank line; a chunk boundary can land mid-event,
+    // so anything after the last separator stays buffered.
+    const parts = buffer.split("\n\n");
+    buffer = parts.pop() ?? "";
+    for (const part of parts) {
+      for (const line of part.split("\n")) {
+        if (!line.startsWith("data:")) continue;
+        try {
+          onEvent(JSON.parse(line.slice(5).trim()) as TranslateEvent);
+        } catch {
+          /* a malformed event must not abort a translation already in progress */
+        }
+      }
+    }
+  }
 }

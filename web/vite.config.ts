@@ -45,6 +45,9 @@ export default defineConfig({
         // Arabic webfonts are large and immutable; precache them so the shell renders
         // correctly offline rather than falling back to a system font mid-word.
         globPatterns: ["**/*.{js,css,html,woff2,png,svg}"],
+        // Nastaliq is ~4x the weight of the entire rest of the shell and is only
+        // needed if the reader picks Urdu. Let the browser fetch it on demand.
+        globIgnores: ["**/notonastaliqurdu-*.woff2"],
         maximumFileSizeToCacheInBytes: 3 * 1024 * 1024,
         runtimeCaching: [
           {
