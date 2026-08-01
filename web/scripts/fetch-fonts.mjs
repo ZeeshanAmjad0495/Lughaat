@@ -24,8 +24,13 @@ const FAMILIES = [
   // Amiri is a revival of the Bulaq Press naskh — the tradition these lexica were
   // actually printed in. It carries the diacritics the corpus is full of.
   { name: "Amiri", css: "family=Amiri:wght@400;700", keep: ["arabic", "latin"] },
+  // NOTE: `keep` is matched EXACTLY. Amiri deliberately omits latin-ext — Amiri is
+  // applied only to Arabic elements while every transliteration (al-Ṣiḥāḥ, Lisān
+  // al-ʿArab) is set in Spectral, so those 21 KB could never be requested.
   // Latin chrome only: dictionary titles in transliteration, buttons, metadata.
-  { name: "Spectral", css: "family=Spectral:wght@400;600", keep: ["latin"] },
+  // Spectral KEEPS latin-ext: ṣ (U+1E63), ḥ (U+1E25) and ā (U+0101) live there and
+  // are exactly what the transliterated dictionary titles are made of.
+  { name: "Spectral", css: "family=Spectral:wght@400;600", keep: ["latin", "latin-ext"] },
   // Urdu translations only. Nastaliq is a large face and most readers never switch
   // to Urdu, so it is deliberately excluded from the service worker precache
   // (see globIgnores in vite.config.ts) and fetched on first use.
@@ -49,7 +54,7 @@ async function run() {
 
     let n = 0;
     for (const [, subset, body] of css.matchAll(BLOCK)) {
-      if (!fam.keep.some((k) => subset === k || subset.startsWith(`${k}-`))) continue;
+      if (!fam.keep.includes(subset)) continue;
       const src = field(body, "src")?.match(/url\((https:[^)]+)\)/)?.[1];
       const weight = field(body, "font-weight") ?? "400";
       const range = field(body, "unicode-range");

@@ -8,6 +8,7 @@ import {
   type SearchResponse,
 } from "./lib/api";
 import { isDictionaryOn, toggleDictionary, useSettings } from "./lib/settings";
+import { ar } from "./lib/format";
 import { DictionaryCard } from "./components/DictionaryCard";
 import { SettingsSheet } from "./components/SettingsSheet";
 
@@ -103,6 +104,9 @@ export default function App() {
     try {
       const data = await search({ q, mode, dicts, limit: 50 }, ac.signal);
       setResult(data);
+      // Otherwise a new search renders under a viewport still scrolled into the old
+      // one's results, with the root chips above the fold and invisible.
+      window.scrollTo({ top: 0, behavior: "auto" });
       try {
         localStorage.setItem(LAST_RESULT_KEY, JSON.stringify(data));
       } catch {
@@ -171,9 +175,11 @@ export default function App() {
 
   return (
     <div className="shell">
+      <a className="skip" href="#results">تخطَّ إلى النتائج</a>
+
       <header className="masthead">
         <div className="masthead__top">
-          <span className="wordmark" lang="ar">لغات</span>
+          <h1 className="wordmark" lang="ar">لغات</h1>
           <span className="wordmark__latin">Lughat</span>
           <span className="masthead__spacer" />
           <button
@@ -218,8 +224,9 @@ export default function App() {
                 aria-pressed={settings.mode === m.id}
                 onClick={() => update("mode", m.id)}
                 title={m.hint}
+                aria-label={`${m.ar} — ${m.hint}`}
               >
-                {m.ar}
+                <span aria-hidden="true">{m.ar}</span>
               </button>
             ))}
           </div>
@@ -244,7 +251,7 @@ export default function App() {
                 }
               >
                 <span lang="ar">{d.title_ar}</span>
-                {d.died_hijri != null && <span className="chip__year">{d.died_hijri}</span>}
+                {d.died_hijri != null && <span className="chip__year">{ar(d.died_hijri)}</span>}
               </button>
             ))}
           </div>
@@ -278,7 +285,7 @@ export default function App() {
         {statusLine}
       </p>
 
-      <main className="results" aria-busy={loading}>
+      <main className="results" id="results" aria-busy={loading}>
         {offline && (
           <p className="banner" role="status">
             أنت غير متصل —{" "}
@@ -336,13 +343,13 @@ export default function App() {
           <>
             <div className="resultbar">
               <span className="resultbar__count">
-                {result.returned.toLocaleString("ar-EG")}
-                {result.truncated && ` من ${result.matched.toLocaleString("ar-EG")}`} نتيجة
+                {ar(result.returned)}
+                {result.truncated && ` من ${ar(result.matched)}`} نتيجة
               </span>
               {result.explicit_root && <span>جذر محدد يدويًا</span>}
               {restored && <span>محفوظ</span>}
               <span className="masthead__spacer" />
-              <span className="ltr" title={`analyzer: ${result.analyzer}`}>
+              <span lang="ar" title={`analyzer: ${result.analyzer}`}>
                 {result.normalized}
               </span>
             </div>

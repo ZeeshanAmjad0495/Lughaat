@@ -18,8 +18,12 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: "autoUpdate",
-      includeAssets: ["fonts/*.woff2", "icons/*.png"],
+      // No includeAssets: it overlapped globPatterns and precached all 10 fonts and
+      // 3 icons TWICE (32 manifest entries, 19 unique). Workbox deduped only because
+      // the revisions happened to match.
       manifest: {
+        // A stable id keeps installs attached if start_url ever changes.
+        id: "/",
         name: "Lughat — لغات",
         short_name: "Lughat",
         description: "Classical Arabic dictionaries, side by side",
@@ -29,7 +33,10 @@ export default defineConfig({
         display: "standalone",
         orientation: "portrait",
         background_color: "#FBF7EF",
-        theme_color: "#8C2F1D",
+        // In display:standalone the manifest value wins and is NOT media-scoped, so
+        // this is the colour a dark-theme install actually gets. Matched to the dark
+        // paper rather than madder.
+        theme_color: "#16130F",
         icons: [
           { src: "/icons/icon-192.png", sizes: "192x192", type: "image/png" },
           { src: "/icons/icon-512.png", sizes: "512x512", type: "image/png" },
@@ -57,7 +64,8 @@ export default defineConfig({
             handler: "CacheFirst",
             options: {
               cacheName: "lughat-entries",
-              expiration: { maxEntries: 500, maxAgeSeconds: 60 * 60 * 24 * 90 },
+              // ~12 KB per entry, so 500 was ~6 MB on top of the precache.
+              expiration: { maxEntries: 200, maxAgeSeconds: 60 * 60 * 24 * 90, purgeOnQuotaError: true },
               cacheableResponse: { statuses: [200] },
             },
           },

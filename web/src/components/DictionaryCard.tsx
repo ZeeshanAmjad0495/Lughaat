@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import {
   ApiError,
   getEntry,
@@ -7,17 +7,18 @@ import {
   type EntryHit,
   type Lang,
 } from "../lib/api";
+import { ar } from "../lib/format";
 
 /** Bodies longer than this open collapsed. Lisan's كتب article is 11,820 characters. */
 const COLLAPSE_OVER = 700;
 
 function Folio({ entry }: { entry: EntryHit }) {
   const parts: string[] = [];
-  if (entry.vol) parts.push(`ج ${entry.vol}`);
-  if (entry.page != null) parts.push(`ص ${entry.page}`);
+  if (entry.vol) parts.push(`ج ${ar(Number(entry.vol))}`);
+  if (entry.page != null) parts.push(`ص ${ar(entry.page)}`);
   // The printed page can be null in the source; the logical page never is, and it is
   // what actually identifies the location.
-  if (!parts.length) parts.push(`§${entry.logical_page}`);
+  if (!parts.length) parts.push(`§${ar(entry.logical_page)}`);
   return <span className="entry__folio">{parts.join(" · ")}</span>;
 }
 
@@ -32,6 +33,7 @@ function Entry({ entry, lang }: { entry: EntryHit; lang: Lang }) {
   const [translating, setTranslating] = useState(false);
   const [cached, setCached] = useState(false);
 
+  const bodyId = useId();
   const bodyRef = useRef<HTMLDivElement>(null);
   const [overflows, setOverflows] = useState(false);
 
@@ -128,6 +130,7 @@ function Entry({ entry, lang }: { entry: EntryHit; lang: Lang }) {
 
       <div
         ref={bodyRef}
+        id={bodyId}
         className={`entry__body${!open ? " entry__body--capped" : ""}${
           !open && overflows ? " entry__body--clipped" : ""
         }`}
@@ -139,12 +142,18 @@ function Entry({ entry, lang }: { entry: EntryHit; lang: Lang }) {
 
       <div className="entry__actions">
         {(long || overflows) && (
-          <button className="action" onClick={toggle} disabled={busy} aria-expanded={open}>
+          <button
+            className="action"
+            onClick={toggle}
+            disabled={busy}
+            aria-expanded={open}
+            aria-controls={bodyId}
+          >
             {busy
               ? "…"
               : open
                 ? "اطوِ"
-                : `اعرض كاملًا · ${entry.body_chars.toLocaleString("ar-EG")} حرفًا`}
+                : `اعرض كاملًا · ${ar(entry.body_chars)} حرفًا`}
           </button>
         )}
         <button
@@ -190,12 +199,12 @@ export function DictionaryCard({ group, lang }: { group: DictionaryGroup; lang: 
         <div className="card__byline">
           <span className="card__author" lang="ar">{group.author}</span>
           {group.died_hijri != null && (
-            <span className="card__died">ت {group.died_hijri} هـ</span>
+            <span className="card__died">ت {ar(group.died_hijri)} هـ</span>
           )}
           <span dir="ltr">{group.title_en}</span>
           {group.truncated && (
             <span title={`${group.matched} matching entries in this dictionary`}>
-              · عرض {group.entries.length} من {group.matched}
+              · عرض {ar(group.entries.length)} من {ar(group.matched)}
             </span>
           )}
         </div>

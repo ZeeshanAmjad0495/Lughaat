@@ -94,6 +94,10 @@ for (const [name, size, opts] of [
   ["icon-192.png", 192, { inset: false }],
   ["icon-512.png", 512, { inset: false }],
   ["icon-maskable-512.png", 512, { inset: true }],
+  // iOS ignores transparency and composites on BLACK, so the rounded corners of the
+  // 192 showed as black notches. This one is full-bleed and fully opaque; iOS applies
+  // its own mask.
+  ["apple-touch-icon.png", 180, { inset: true }],
 ]) {
   const buf = png(size, opts);
   await writeFile(resolve(OUT, name), buf);
