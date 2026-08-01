@@ -1,0 +1,32 @@
+# Phase 0/1 (ingestion) need NO dependencies — stdlib + bundled sqlite3 only.
+# These are for Phase 2 (the API) onward.
+
+fastapi
+uvicorn
+httpx          # test client
+
+# Root analysis (optional, server-only).
+#
+# camel-tools declares torch, transformers, scipy and scikit-learn, none of which the
+# morphological analyzer uses — installing normally produces a 1.1 GB venv. Install it
+# without dependencies and add only what the analyzer actually imports:
+#
+#   pip install --no-deps camel-tools
+#   pip install cachetools pyrsistent regex requests tqdm docopt six dill \
+#               muddler emoji editdistance tabulate
+#   camel_data -i morphology-db-msa-r13     # 40 MB; NOT bundled with the package
+#
+# calima-msa-r13 is GPL-2 (derived from AraMorph). It stays server-side; the Expo app
+# uses the corpus-derived analyzer, which carries no such constraint.
+cachetools
+pyrsistent
+regex
+requests
+tqdm
+docopt
+six
+dill
+muddler
+emoji
+editdistance
+tabulate
