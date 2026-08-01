@@ -1,0 +1,433 @@
+@import "./fonts.css";
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   Lughat — editorial, manuscript-inflected.
+
+   The content is the design: entries run to 12,000 characters of vocalized
+   classical Arabic. Everything here serves long-form reading — warm paper rather
+   than white, hairline rules rather than shadows, and generous leading because
+   Arabic diacritics sit above and below the baseline and collide at normal
+   line-height. Rubricated madder accents follow the manuscript convention of
+   marking headwords in red.
+   ───────────────────────────────────────────────────────────────────────────── */
+
+:root {
+  --paper: #fbf7ef;
+  --paper-raised: #fffdf8;
+  --paper-sunk: #f3ece0;
+  --ink: #221e1a;
+  --ink-soft: #5c5348;
+  --ink-faint: #8b8073;
+  --rule: #e3dbcb;
+  --rule-strong: #cbc0aa;
+  --madder: #8c2f1d;
+  --madder-soft: #a8543f;
+  --ochre: #a67c3d;
+  --focus: #2f5d62;
+  /* A scrim must always DARKEN. Deriving it from --ink made it a light wash in
+     dark mode, washing the page out instead of dimming it. */
+  --scrim: rgba(34, 30, 26, 0.42);
+
+  --step-0: 1rem;
+  --step-1: 1.125rem;
+  --step-2: 1.375rem;
+  --step-3: 1.75rem;
+
+  --sp-1: 0.25rem;
+  --sp-2: 0.5rem;
+  --sp-3: 0.75rem;
+  --sp-4: 1rem;
+  --sp-5: 1.5rem;
+  --sp-6: 2rem;
+  --sp-7: 3rem;
+
+  --radius: 3px;
+  --measure: 68ch;
+  --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #16130f;
+    --paper-raised: #1e1a15;
+    --paper-sunk: #110e0b;
+    --ink: #e8e1d4;
+    --ink-soft: #a79c8a;
+    --ink-faint: #7a7061;
+    --rule: #2e2820;
+    --rule-strong: #443c30;
+    --madder: #d97757;
+    --madder-soft: #b9634b;
+    --ochre: #c79a55;
+    --focus: #6fa8ae;
+    --scrim: rgba(0, 0, 0, 0.62);
+  }
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --paper: #fbf7ef; --paper-raised: #fffdf8; --paper-sunk: #f3ece0;
+  --ink: #221e1a; --ink-soft: #5c5348; --ink-faint: #8b8073;
+  --rule: #e3dbcb; --rule-strong: #cbc0aa;
+  --madder: #8c2f1d; --madder-soft: #a8543f; --ochre: #a67c3d; --focus: #2f5d62;
+  --scrim: rgba(34, 30, 26, 0.42);
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #16130f; --paper-raised: #1e1a15; --paper-sunk: #110e0b;
+  --ink: #e8e1d4; --ink-soft: #a79c8a; --ink-faint: #7a7061;
+  --rule: #2e2820; --rule-strong: #443c30;
+  --madder: #d97757; --madder-soft: #b9634b; --ochre: #c79a55; --focus: #6fa8ae;
+  --scrim: rgba(0, 0, 0, 0.62);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html { -webkit-text-size-adjust: 100%; }
+
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: "Spectral", Georgia, serif;
+  font-size: var(--step-0);
+  line-height: 1.6;
+  /* A faint vertical fibre, like laid paper. Sits under everything, costs nothing. */
+  background-image: repeating-linear-gradient(
+    90deg,
+    transparent 0 3px,
+    color-mix(in srgb, var(--ink) 1.5%, transparent) 3px 4px
+  );
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+button { font: inherit; color: inherit; cursor: pointer; }
+
+/* ── Shell ───────────────────────────────────────────────────────────────── */
+
+.shell { max-width: 46rem; margin: 0 auto; padding: 0 var(--sp-4) var(--sp-7); }
+
+.masthead {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  margin: 0 calc(-1 * var(--sp-4));
+  padding: var(--sp-3) var(--sp-4) var(--sp-3);
+  background: color-mix(in srgb, var(--paper) 92%, transparent);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--rule);
+}
+
+.masthead__top {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-3);
+}
+
+.wordmark {
+  font-family: "Amiri", serif;
+  font-size: var(--step-3);
+  font-weight: 700;
+  line-height: 1;
+  color: var(--madder);
+  letter-spacing: 0.01em;
+}
+
+.wordmark__latin {
+  font-family: "Spectral", serif;
+  font-size: 0.7rem;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+}
+
+.masthead__spacer { flex: 1; }
+
+/* ── Search ──────────────────────────────────────────────────────────────── */
+
+.search { display: flex; gap: var(--sp-2); align-items: stretch; }
+
+.search__field {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  background: var(--paper-raised);
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius);
+  padding: 0 var(--sp-3);
+  transition: border-color 160ms var(--ease);
+}
+.search__field:focus-within { border-color: var(--madder); }
+
+.search__input {
+  flex: 1;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-family: "Amiri", serif;
+  /* 16px minimum or iOS zooms the viewport on focus. */
+  font-size: var(--step-2);
+  padding: 0.6rem 0;
+  min-height: 44px;
+  outline: none;
+}
+.search__input::placeholder { color: var(--ink-faint); opacity: 1; font-size: var(--step-1); }
+
+.search__clear {
+  border: 0; background: transparent; color: var(--ink-faint);
+  padding: var(--sp-2); line-height: 1; min-width: 32px;
+}
+.search__clear:hover { color: var(--madder); }
+
+.modes { display: flex; border: 1px solid var(--rule-strong); border-radius: var(--radius); overflow: hidden; }
+.modes__btn {
+  border: 0; background: var(--paper-raised); color: var(--ink-soft);
+  padding: 0 var(--sp-3); min-height: 44px; min-width: 44px;
+  font-size: 0.8rem; white-space: nowrap;
+  border-inline-end: 1px solid var(--rule);
+  transition: background 140ms var(--ease), color 140ms var(--ease);
+}
+.modes__btn:last-child { border-inline-end: 0; }
+.modes__btn[aria-pressed="true"] { background: var(--madder); color: var(--paper-raised); }
+
+/* ── Chips ───────────────────────────────────────────────────────────────── */
+
+.chiprow {
+  display: flex; gap: var(--sp-2); flex-wrap: nowrap; overflow-x: auto;
+  padding: var(--sp-3) 0 var(--sp-1);
+  scrollbar-width: none; -ms-overflow-style: none;
+}
+.chiprow::-webkit-scrollbar { display: none; }
+@media (min-width: 34rem) { .chiprow { flex-wrap: wrap; overflow: visible; } }
+
+.chip {
+  display: inline-flex; align-items: center; gap: var(--sp-2);
+  border: 1px solid var(--rule-strong); border-radius: 999px;
+  background: transparent; color: var(--ink-soft);
+  padding: 0.4rem var(--sp-3); min-height: 36px;
+  font-size: 0.8rem; white-space: nowrap;
+  transition: all 140ms var(--ease);
+}
+.chip:hover { border-color: var(--ink-faint); }
+.chip[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--madder) 12%, transparent);
+  border-color: var(--madder);
+  color: var(--madder);
+}
+.chip__year { font-size: 0.7rem; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
+.chip[aria-pressed="true"] .chip__year { color: var(--madder-soft); }
+
+.chip--root { font-family: "Amiri", serif; font-size: var(--step-1); padding-block: 0.3rem; }
+.chip--root .chip__meta { font-family: "Spectral", serif; font-size: 0.65rem; color: var(--ink-faint); }
+.chip--unattested { opacity: 0.55; font-style: italic; }
+
+.chiplabel {
+  font-size: 0.68rem; letter-spacing: 0.16em; text-transform: uppercase;
+  color: var(--ink-faint); padding-top: var(--sp-4);
+}
+
+/* ── Results ─────────────────────────────────────────────────────────────── */
+
+.results { margin-top: var(--sp-5); }
+
+.resultbar {
+  display: flex; align-items: baseline; gap: var(--sp-3);
+  padding-bottom: var(--sp-3); border-bottom: 1px solid var(--rule);
+  font-size: 0.78rem; color: var(--ink-faint);
+}
+.resultbar__count { font-variant-numeric: tabular-nums; }
+
+/* The chronological spine: one continuous rule the cards hang off, so the eye
+   reads the sequence as a timeline rather than as unrelated boxes. */
+.timeline { position: relative; padding-inline-start: var(--sp-5); }
+.timeline::before {
+  content: "";
+  position: absolute; inset-block: 0.9rem 2rem; inset-inline-start: 5px;
+  width: 1px; background: linear-gradient(var(--rule-strong), transparent);
+}
+
+.card { position: relative; padding: var(--sp-5) 0; border-bottom: 1px solid var(--rule); }
+.card:last-child { border-bottom: 0; }
+
+.card::before {
+  content: "";
+  position: absolute; inset-inline-start: calc(-1 * var(--sp-5) + 1px); top: 1.55rem;
+  width: 9px; height: 9px; border-radius: 50%;
+  background: var(--paper); border: 1.5px solid var(--ochre);
+}
+
+.card__head { margin-bottom: var(--sp-3); }
+
+.card__title {
+  font-family: "Amiri", serif; font-size: var(--step-2); font-weight: 700;
+  color: var(--ink); margin: 0; line-height: 1.35;
+}
+
+.card__byline {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--sp-2);
+  margin-top: var(--sp-1); font-size: 0.78rem; color: var(--ink-faint);
+}
+.card__author { font-family: "Amiri", serif; font-size: 0.95rem; color: var(--ink-soft); }
+.card__died { font-variant-numeric: tabular-nums; letter-spacing: 0.04em; }
+
+.entry { padding-top: var(--sp-3); border-top: 1px dotted var(--rule); }
+.entry + .entry { margin-top: var(--sp-4); }
+
+.entry__head {
+  display: flex; flex-wrap: wrap; align-items: baseline;
+  gap: var(--sp-2) var(--sp-3); margin-bottom: var(--sp-2);
+}
+
+.entry__headword {
+  font-family: "Amiri", serif; font-size: var(--step-2); font-weight: 700;
+  color: var(--madder);
+}
+
+.entry__folio {
+  font-size: 0.72rem; color: var(--ink-faint);
+  font-variant-numeric: tabular-nums; letter-spacing: 0.05em;
+}
+.entry__crumb { font-family: "Amiri", serif; font-size: 0.9rem; color: var(--ink-faint); }
+
+/* The reading surface. Everything above is chrome; this is the book. */
+.entry__body {
+  font-family: "Amiri", serif;
+  font-size: var(--step-2);
+  /* Arabic needs far more leading than Latin — harakat sit above and below the
+     baseline and touch at 1.6. */
+  line-height: 2.05;
+  color: var(--ink);
+  max-width: var(--measure);
+  text-align: justify;
+  text-justify: inter-word;
+  hyphens: none;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
+.entry__body--clipped {
+  position: relative;
+  max-height: 15.5rem;
+  overflow: hidden;
+  /* Fade rather than a hard cut, so it reads as continuing text. */
+  -webkit-mask-image: linear-gradient(#000 60%, transparent 100%);
+  mask-image: linear-gradient(#000 60%, transparent 100%);
+}
+
+.entry__actions {
+  display: flex; flex-wrap: wrap; gap: var(--sp-2);
+  margin-top: var(--sp-3);
+}
+
+.action {
+  border: 1px solid var(--rule-strong); background: transparent;
+  color: var(--ink-soft); border-radius: var(--radius);
+  padding: 0.4rem var(--sp-3); min-height: 40px;
+  font-size: 0.78rem;
+  transition: all 140ms var(--ease);
+}
+.action:hover:not(:disabled) { border-color: var(--madder); color: var(--madder); }
+.action:disabled { opacity: 0.45; cursor: not-allowed; }
+.action--primary { border-color: var(--madder); color: var(--madder); }
+
+.translation {
+  margin-top: var(--sp-4); padding: var(--sp-4);
+  background: var(--paper-sunk); border-inline-start: 2px solid var(--ochre);
+  border-radius: var(--radius);
+}
+.translation__label {
+  font-size: 0.66rem; letter-spacing: 0.16em; text-transform: uppercase;
+  color: var(--ink-faint); margin-bottom: var(--sp-2);
+}
+.translation__text { max-width: var(--measure); white-space: pre-wrap; }
+.translation__text[lang="en"] { direction: ltr; text-align: left; font-family: "Spectral", serif; }
+.translation__text[lang="ur"] {
+  direction: rtl; text-align: right;
+  font-family: "Noto Nastaliq Urdu", "Amiri", serif; line-height: 2.4; font-size: 1.05rem;
+}
+
+/* ── States ──────────────────────────────────────────────────────────────── */
+
+.note { padding: var(--sp-6) 0; color: var(--ink-faint); text-align: center; }
+.note--error { color: var(--madder); }
+.note__hint { font-size: 0.82rem; margin-top: var(--sp-2); }
+
+.skeleton { padding: var(--sp-5) 0; border-bottom: 1px solid var(--rule); }
+.skeleton__bar {
+  height: 0.8rem; border-radius: 2px; margin-bottom: var(--sp-2);
+  background: linear-gradient(90deg, var(--paper-sunk), var(--rule), var(--paper-sunk));
+  background-size: 200% 100%;
+  animation: shimmer 1.4s linear infinite;
+}
+@keyframes shimmer { to { background-position: -200% 0; } }
+
+.empty__glyph {
+  font-family: "Amiri", serif; font-size: 3.5rem; color: var(--rule-strong);
+  line-height: 1; margin-bottom: var(--sp-3);
+}
+
+/* ── Settings ────────────────────────────────────────────────────────────── */
+
+.iconbtn {
+  border: 1px solid transparent; background: transparent; color: var(--ink-faint);
+  min-width: 44px; min-height: 44px; border-radius: var(--radius);
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.iconbtn:hover { color: var(--madder); border-color: var(--rule); }
+
+.sheet {
+  position: fixed; inset: 0; z-index: 40;
+  background: var(--scrim);
+  display: flex; align-items: flex-end; justify-content: center;
+  animation: fade 180ms var(--ease);
+}
+@media (min-width: 34rem) { .sheet { align-items: center; } }
+
+.sheet__panel {
+  width: min(30rem, 100%); max-height: 85vh; overflow-y: auto;
+  background: var(--paper-raised);
+  border: 1px solid var(--rule-strong);
+  border-radius: 8px 8px 0 0;
+  padding: var(--sp-5);
+  padding-bottom: max(var(--sp-5), env(safe-area-inset-bottom));
+  animation: rise 240ms var(--ease);
+}
+@media (min-width: 34rem) { .sheet__panel { border-radius: 6px; } }
+
+@keyframes fade { from { opacity: 0; } }
+@keyframes rise { from { transform: translateY(12px); opacity: 0; } }
+
+.sheet__title {
+  font-family: "Amiri", serif; font-size: var(--step-2); font-weight: 700;
+  margin: 0 0 var(--sp-4); color: var(--madder);
+}
+.field { margin-bottom: var(--sp-5); }
+.field__label {
+  display: block; font-size: 0.7rem; letter-spacing: 0.14em;
+  text-transform: uppercase; color: var(--ink-faint); margin-bottom: var(--sp-2);
+}
+.field__hint { font-size: 0.76rem; color: var(--ink-faint); margin-top: var(--sp-2); }
+
+.segmented { display: flex; border: 1px solid var(--rule-strong); border-radius: var(--radius); overflow: hidden; }
+.segmented button {
+  flex: 1; border: 0; background: var(--paper); color: var(--ink-soft);
+  padding: 0.55rem; min-height: 44px; font-size: 0.85rem;
+  border-inline-end: 1px solid var(--rule);
+}
+.segmented button:last-child { border-inline-end: 0; }
+.segmented button[aria-pressed="true"] { background: var(--madder); color: var(--paper-raised); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
