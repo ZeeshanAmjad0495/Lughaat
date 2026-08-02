@@ -12,7 +12,8 @@
       "infoPlist": {
         "NSAppTransportSecurity": {
           "NSAllowsLocalNetworking": true
-        }
+        },
+        "NSLocalNetworkUsageDescription": "Lughat reads its dictionaries from a server you run yourself, usually a computer on your own network. Without this permission the app cannot reach it."
       }
     },
     "android": {
@@ -23,17 +24,32 @@
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
       "predictiveBackGestureEnabled": false,
-      "package": "com.lughat.reader",
-      "usesCleartextTraffic": true
+      "package": "com.lughat.reader"
     },
     "web": {
       "favicon": "./assets/favicon.png"
     },
     "plugins": [
-      "expo-font"
+      "expo-font",
+      "expo-system-ui",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 160,
+          "resizeMode": "contain",
+          "backgroundColor": "#FBF7EF",
+          "dark": { "backgroundColor": "#16130F" }
+        }
+      ],
+      [
+        "expo-build-properties",
+        {
+          "android": { "usesCleartextTraffic": true }
+        }
+      ]
     ],
     "backgroundColor": "#FBF7EF",
-    "primaryColor": "#8C2F1D",
-    "locales": {}
+    "primaryColor": "#8C2F1D"
   }
 }

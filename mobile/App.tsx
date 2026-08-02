@@ -1,16 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ActivityIndicator,
   Pressable,
-  SafeAreaView,
   ScrollView,
   StatusBar,
   StyleSheet,
   Text,
   TextInput,
   useColorScheme,
+  useWindowDimensions,
   View,
 } from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
 import { useFonts } from "expo-font";
 import {
   ApiError,
@@ -19,6 +20,7 @@ import {
   search,
   type Dictionary,
   type Mode,
+  type RootCandidate,
   type SearchResponse,
 } from "./src/lib/api";
 import {
@@ -27,6 +29,7 @@ import {
   toggleDictionary,
   useSettings,
 } from "./src/lib/settings";
+import { ar, arScore, isolate } from "./src/lib/text";
 import { DictionaryCard } from "./src/components/DictionaryCard";
 import { SettingsSheet } from "./src/components/SettingsSheet";
 import { DARK, FONTS, LIGHT, SPACE, type Palette } from "./src/lib/theme";
@@ -40,27 +43,75 @@ const MODES: { id: Mode; ar: string }[] = [
 /** Must match `ROOT_PREFIX` in lughat/search.py. */
 const ROOT_PREFIX = "جذر:";
 
-const ar = (n: number) => n.toLocaleString("ar-EG");
+/**
+ * Below this the masthead eats half the screen, so the reading column gets the space
+ * back: measured at 320x568 the masthead is 39% empty and 49% with a root chip row,
+ * leaving 1.5 lines of dictionary prose above the fold against an 8-line default.
+ */
+const SHORT_VIEWPORT = 700;
+
+/** ~65 characters of 21px Amiri. Unbounded, a tablet renders 80+ per line. */
+const MAX_MEASURE = 640;
+
+/**
+ * Horizontal chip row that opens on the highest-ranked chip.
+ *
+ * `row-reverse` puts item 0 at the far END of the content box while the scroll offset
+ * starts at 0, so the top-scoring roots rendered off-screen and the tied 0.22
+ * candidates filled the visible window — measured at 390px, قام/قوم/قهم all sat beyond
+ * the right edge. React Native mirrors a horizontal ScrollView only when Yoga's layout
+ * direction is RTL, and `direction: "rtl"` — the documented way to set that — is
+ * rejected outright by react-native-web's style validator, which logs an error per
+ * chip. Scrolling to the maximum offset lands on item 0 on both platforms instead,
+ * with no platform branch and no invalid style.
+ */
+function ChipRow({ children, style }: { children: ReactNode; style: object }) {
+  const ref = useRef<ScrollView>(null);
+  return (
+    <ScrollView
+      ref={ref}
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      style={style}
+      contentContainerStyle={chipRowInner}
+      keyboardShouldPersistTaps="handled"
+      onContentSizeChange={() => ref.current?.scrollToEnd({ animated: false })}
+    >
+      {children}
+    </ScrollView>
+  );
+}
+
+const chipRowInner = { flexDirection: "row-reverse", gap: SPACE.sm, paddingVertical: 2 } as const;
 
 export default function App() {
   const fallbackApi = useMemo(defaultApiBase, []);
   const { settings, update, setSettings, loaded } = useSettings(fallbackApi);
   const scheme = useColorScheme();
+  const { height: viewportHeight } = useWindowDimensions();
+  const compact = viewportHeight < SHORT_VIEWPORT;
 
-  const [fontsLoaded] = useFonts({
+  // Amiri only. Nastaliq is 515KB that most readers never see a glyph of — it is
+  // reachable only after switching to Urdu and waiting out a translation — so it loads
+  // on demand in DictionaryCard rather than gating first render for everybody.
+  const [fontsLoaded, fontError] = useFonts({
     [FONTS.arabic]: require("./assets/fonts/Amiri-Regular.ttf"),
     [FONTS.arabicBold]: require("./assets/fonts/Amiri-Bold.ttf"),
-    [FONTS.urdu]: require("./assets/fonts/NotoNastaliqUrdu-Regular.ttf"),
   });
 
   const [query, setQuery] = useState("");
   const [pinnedRoot, setPinnedRoot] = useState<string | null>(null);
   const [result, setResult] = useState<SearchResponse | null>(null);
+  // Held separately from `result`: pinning rewrites the query to `جذر:x`, which the
+  // server answers with explicit_root=true and no alternatives, so reading the chips
+  // off the current result made pinning a one-way door with no way back to the others.
+  const [rootChoices, setRootChoices] = useState<RootCandidate[]>([]);
   const [dictionaries, setDictionaries] = useState<Dictionary[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const inFlight = useRef<AbortController | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
 
   const theme: Palette =
     settings.theme === "system"
@@ -92,7 +143,7 @@ export default function App() {
         /* the search error surfaces the real problem */
       });
     return () => ac.abort();
-  }, [loaded, settings.apiBase, setSettings]);
+  }, [loaded, settings.apiBase, setSettings, retryTick]);
 
   const active = useMemo(
     () => (settings.dicts.length ? settings.dicts : undefined),
@@ -109,14 +160,18 @@ export default function App() {
       const data = await search({ q, mode, dicts, limit: 50 }, ac.signal);
       if (ac.signal.aborted) return;
       setResult(data);
+      if (!data.explicit_root && data.mode === "root") setRootChoices(data.roots ?? []);
     } catch (e) {
       if (ac.signal.aborted) return;
       if (e instanceof ApiError) {
         // A reachable server that refused: the old results answer nothing now.
         setResult(null);
+        setRootChoices([]);
         setError(e.message);
       } else {
-        // Transport failure: keep whatever is on screen rather than blanking it.
+        // Transport failure: keep whatever is on screen rather than blanking it. The
+        // results stay rendered behind the banner below, which is what makes this
+        // branch mean anything — previously it hid them just as thoroughly.
         setError("TRANSPORT");
       }
     } finally {
@@ -133,43 +188,60 @@ export default function App() {
       inFlight.current = null;
       setLoading(false);
       setError(null);
+      // Deleting the query with Backspace has to clear the results, exactly as the ✕
+      // does. Without this the previous word's articles stayed on screen under an empty
+      // search box, which is the same defect the web client shipped with.
+      setResult(null);
+      setRootChoices([]);
       return;
     }
     const t = setTimeout(() => run(q, settings.mode, active), 250);
     return () => clearTimeout(t);
-  }, [query, pinnedRoot, settings.mode, active, run, loaded]);
+    // `settings.apiBase` is a real dependency: `run` reads the module-level base at call
+    // time, so without it, correcting the address in Settings — which is precisely what
+    // the error message tells the reader to do — never re-issues the search.
+  }, [query, pinnedRoot, settings.mode, active, run, loaded, settings.apiBase, retryTick]);
 
-  if (!fontsLoaded) {
+  // A font that fails to decode must not cost the reader the app: `loaded` never turns
+  // true on that path, so gating on it alone was an unrecoverable spinner with no
+  // message and no timeout. The system Arabic fallback is worse-looking and readable.
+  if (!fontsLoaded && !fontError) {
     return (
-      <SafeAreaView style={s.screen}>
+      <SafeAreaView style={s.screen} edges={["top", "left", "right"]}>
         <ActivityIndicator style={{ marginTop: 80 }} color={theme.madder} />
       </SafeAreaView>
     );
   }
 
-  const showRootChips =
-    result && result.mode === "root" && result.roots.length > 1 && !result.explicit_root;
+  // Driven by `rootChoices`, not by the current result, so the alternatives survive
+  // pinning — the row stays up and the pinned chip can be pressed again to unpin.
+  const showRootChips = settings.mode === "root" && rootChoices.length > 1;
 
   return (
-    <SafeAreaView style={s.screen}>
+    <SafeAreaView style={s.screen} edges={["top", "left", "right"]}>
       <StatusBar barStyle={theme === DARK ? "light-content" : "dark-content"} />
 
-      <View style={s.masthead}>
-        <View style={s.mastheadTop}>
-          <Text style={s.wordmark}>لغات</Text>
-          <Text style={s.wordmarkLatin}>LUGHAT</Text>
-          <View style={{ flex: 1 }} />
-          <Pressable
-            onPress={() => setShowSettings(true)}
-            style={s.iconBtn}
-            accessibilityRole="button"
-            accessibilityLabel="الإعدادات"
-          >
-            <Text style={s.iconGlyph}>⚙</Text>
-          </Pressable>
-        </View>
+      <View style={[s.masthead, compact && s.mastheadCompact]}>
+        {/* On a short phone the wordmark row is a whole 44px band of chrome above a
+            masthead that already eats half the screen, so it folds into the search row
+            and the gear moves inside it. Measured 269px (47%) before, 225px after. */}
+        {compact ? null : (
+          <View style={s.mastheadTop}>
+            <Text style={s.wordmark}>لغات</Text>
+            <Text style={s.wordmarkLatin}>LUGHAT</Text>
+            <View style={{ flex: 1 }} />
+            <Pressable
+              onPress={() => setShowSettings(true)}
+              style={s.iconBtn}
+              accessibilityRole="button"
+              accessibilityLabel="الإعدادات"
+            >
+              <Text style={s.iconGlyph}>⚙</Text>
+            </Pressable>
+          </View>
+        )}
 
-        <View style={s.searchRow}>
+        <View style={[s.searchRow, compact && s.searchRowCompact]}>
           <TextInput
             style={s.input}
             value={pinnedRoot ? `${ROOT_PREFIX}${pinnedRoot}` : query}
@@ -190,6 +262,7 @@ export default function App() {
                 setQuery("");
                 setPinnedRoot(null);
                 setResult(null);
+                setRootChoices([]);
                 setError(null);
               }}
               style={s.clear}
@@ -197,6 +270,16 @@ export default function App() {
               accessibilityLabel="مسح"
             >
               <Text style={s.clearGlyph}>✕</Text>
+            </Pressable>
+          ) : null}
+          {compact ? (
+            <Pressable
+              onPress={() => setShowSettings(true)}
+              style={s.iconBtn}
+              accessibilityRole="button"
+              accessibilityLabel="الإعدادات"
+            >
+              <Text style={s.iconGlyph}>⚙</Text>
             </Pressable>
           ) : null}
         </View>
@@ -218,95 +301,113 @@ export default function App() {
         </View>
 
         {dictionaries.length > 1 ? (
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={s.chipRow}>
-            <View style={s.chipRowInner}>
-              {dictionaries.map((d) => {
-                const on = isDictionaryOn(settings.dicts, d.slug);
-                return (
-                  <Pressable
-                    key={d.slug}
-                    style={[s.chip, on && s.chipOn]}
-                    onPress={() =>
-                      update(
-                        "dicts",
-                        toggleDictionary(
-                          settings.dicts,
-                          dictionaries.map((x) => x.slug),
-                          d.slug,
-                        ),
-                      )
-                    }
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: on }}
-                  >
-                    <Text style={[s.chipText, on && s.chipTextOn]}>{d.title_ar}</Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          </ScrollView>
+          <ChipRow style={s.chipRow}>
+            {dictionaries.map((d) => {
+              const on = isDictionaryOn(settings.dicts, d.slug);
+              return (
+                <Pressable
+                  key={d.slug}
+                  style={[s.chip, on && s.chipOn]}
+                  onPress={() =>
+                    // Updater form: two chips pressed in the same frame both apply,
+                    // where reading `settings.dicts` from the closure lost the first.
+                    update("dicts", (prev) =>
+                      toggleDictionary(
+                        prev.dicts,
+                        dictionaries.map((x) => x.slug),
+                        d.slug,
+                      ),
+                    )
+                  }
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: on }}
+                >
+                  <Text style={[s.chipText, on && s.chipTextOn]}>{d.title_ar}</Text>
+                </Pressable>
+              );
+            })}
+          </ChipRow>
         ) : null}
 
         {showRootChips ? (
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={s.chipRow}>
-            <View style={s.chipRowInner}>
-              {result!.roots.map((r) => {
-                const on = pinnedRoot === r.root;
-                return (
-                  <Pressable
-                    key={r.root}
-                    style={[s.chip, on && s.chipOn, !r.attested && s.chipUnattested]}
-                    onPress={() => setPinnedRoot(on ? null : r.root)}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: on }}
-                  >
-                    <Text style={[s.chipText, on && s.chipTextOn]}>{r.root}</Text>
-                    <Text style={s.chipMeta}>{r.score.toFixed(2)}</Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          </ScrollView>
+          <ChipRow style={s.chipRow}>
+            {rootChoices.map((r) => {
+              const on = pinnedRoot === r.root;
+              return (
+                <Pressable
+                  key={r.root}
+                  style={[s.chip, on && s.chipOn, !r.attested && s.chipUnattested]}
+                  onPress={() => setPinnedRoot(on ? null : r.root)}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: on }}
+                >
+                  <Text style={[s.chipText, on && s.chipTextOn]}>{r.root}</Text>
+                  <Text style={s.chipMeta}>
+                    {typeof r.score === "number" ? arScore(r.score) : ""}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ChipRow>
         ) : null}
       </View>
 
-      <ScrollView contentContainerStyle={s.results} keyboardDismissMode="on-drag">
+      <ScrollView
+        contentContainerStyle={s.results}
+        keyboardDismissMode="on-drag"
+        keyboardShouldPersistTaps="handled"
+      >
         {loading ? (
           <ActivityIndicator color={theme.madder} style={{ marginTop: SPACE.xl }} />
         ) : null}
 
-        {!loading && error ? (
+        {error ? (
           <View style={s.note}>
             <Text style={s.noteText}>
               {error === "TRANSPORT" ? "تعذر الوصول إلى الخادم." : error}
             </Text>
             <Text style={s.noteHint}>
-              Set the API address in Settings. Currently {settings.apiBase}.
+              {isolate(`Set the API address in Settings. Currently ${settings.apiBase}.`)}
             </Text>
+            <Pressable
+              style={s.retry}
+              onPress={() => setRetryTick((n) => n + 1)}
+              accessibilityRole="button"
+            >
+              <Text style={s.retryText}>أعد المحاولة · Retry</Text>
+            </Pressable>
           </View>
         ) : null}
 
-        {!loading && !error && result && result.matched === 0 ? (
-          <View style={s.note}>
+        {/* Dimmed rather than unmounted while loading: blanking the list on every
+            debounced keystroke made typing feel like the app kept losing the results. */}
+        {result && result.matched === 0 && !error ? (
+          <View style={[s.note, loading && s.stale]}>
             <Text style={s.glyph}>؟</Text>
             <Text style={s.noteText}>لا نتائج لـ {result.query}</Text>
           </View>
         ) : null}
 
-        {!loading && !error && result && result.matched > 0 ? (
-          <>
+        {result && result.matched > 0 ? (
+          <View style={loading ? s.stale : undefined}>
             <View style={s.resultBar}>
               <Text style={s.resultCount}>
-                {ar(result.returned)}
+                {ar(result.returned ?? 0)}
                 {result.truncated ? ` من ${ar(result.matched)}` : ""} نتيجة
               </Text>
               <View style={{ flex: 1 }} />
               <Text style={s.resultMeta}>{result.normalized}</Text>
             </View>
-            {result.groups.map((g) => (
-              <DictionaryCard key={g.slug} group={g} lang={settings.lang} c={theme} />
+            {(result.groups ?? []).map((g) => (
+              <DictionaryCard
+                key={g.slug}
+                group={g}
+                lang={settings.lang}
+                c={theme}
+                collapsedLines={compact ? 5 : 8}
+              />
             ))}
-          </>
+          </View>
         ) : null}
 
         {!result && !loading && !error ? (
@@ -338,6 +439,7 @@ const styles = (c: Palette) =>
       borderBottomWidth: StyleSheet.hairlineWidth,
       borderBottomColor: c.rule,
     },
+    mastheadCompact: { paddingBottom: 2, paddingTop: SPACE.sm },
     mastheadTop: { flexDirection: "row-reverse", alignItems: "baseline", gap: SPACE.md },
     wordmark: { fontFamily: FONTS.arabicBold, fontSize: 26, color: c.madder },
     wordmarkLatin: { fontSize: 10, letterSpacing: 3, color: c.inkFaint },
@@ -354,6 +456,7 @@ const styles = (c: Palette) =>
       paddingHorizontal: SPACE.md,
       marginTop: SPACE.sm,
     },
+    searchRowCompact: { marginTop: 0, paddingLeft: 0 },
     input: {
       flex: 1,
       minHeight: 46,
@@ -382,7 +485,6 @@ const styles = (c: Palette) =>
     modeTextOn: { color: c.paperRaised },
 
     chipRow: { marginTop: SPACE.sm },
-    chipRowInner: { flexDirection: "row-reverse", gap: SPACE.sm, paddingVertical: 2 },
     chip: {
       flexDirection: "row-reverse",
       alignItems: "center",
@@ -401,7 +503,16 @@ const styles = (c: Palette) =>
     chipTextOn: { color: c.madder },
     chipMeta: { fontSize: 10, color: c.inkFaint },
 
-    results: { paddingHorizontal: SPACE.lg, paddingBottom: SPACE.xxl * 2 },
+    results: {
+      paddingHorizontal: SPACE.lg,
+      paddingBottom: SPACE.xxl * 2,
+      // The measure, not the window: 712px of 21px Amiri on a tablet is ~80 characters
+      // per line, well past what the eye tracks back comfortably.
+      maxWidth: MAX_MEASURE,
+      width: "100%",
+      alignSelf: "center",
+    },
+    stale: { opacity: 0.4 },
     resultBar: {
       flexDirection: "row-reverse",
       alignItems: "baseline",
@@ -410,10 +521,20 @@ const styles = (c: Palette) =>
       borderBottomColor: c.rule,
     },
     resultCount: { fontSize: 12, color: c.inkFaint },
-    resultMeta: { fontSize: 12, color: c.inkFaint, writingDirection: "ltr" },
+    resultMeta: { fontSize: 12, color: c.inkFaint, textAlign: "left" },
 
     note: { paddingVertical: SPACE.xxl, alignItems: "center", gap: SPACE.sm },
     glyph: { fontFamily: FONTS.arabic, fontSize: 44, color: c.ruleStrong },
     noteText: { fontSize: 15, color: c.inkFaint, textAlign: "center" },
     noteHint: { fontSize: 12, color: c.inkFaint, textAlign: "center" },
+    retry: {
+      marginTop: SPACE.md,
+      minHeight: 44,
+      justifyContent: "center",
+      paddingHorizontal: SPACE.xl,
+      borderWidth: 1,
+      borderColor: c.controlBorder,
+      borderRadius: 3,
+    },
+    retryText: { fontSize: 14, color: c.inkSoft },
   });

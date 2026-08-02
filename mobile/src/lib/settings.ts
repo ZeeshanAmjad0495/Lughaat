@@ -1,5 +1,5 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { setApiBase, type Lang, type Mode } from "./api";
 
 export type Theme = "system" | "light" | "dark";
@@ -87,6 +87,11 @@ export function reconcileDictionaries(current: string[], all: string[]): string[
 export function useSettings(fallbackApi: string) {
   const [settings, setSettings] = useState<Settings>(() => defaults(fallbackApi));
   const [loaded, setLoaded] = useState(false);
+  // A read that FAILS is not a read that returned nothing. Flipping `loaded` on the
+  // rejection path let the persist effect below write in-memory defaults straight over
+  // an intact stored value — losing, among other things, the hand-typed API address,
+  // which is the one setting a reader cannot rediscover.
+  const readFailed = useRef(false);
 
   useEffect(() => {
     let alive = true;
@@ -96,25 +101,38 @@ export function useSettings(fallbackApi: string) {
         const parsed = parseSettings(raw, fallbackApi);
         setSettings(parsed);
         setApiBase(parsed.apiBase);
+        setLoaded(true);
       })
       .catch(() => {
-        /* storage unavailable; defaults are already in state */
-      })
-      .finally(() => alive && setLoaded(true));
+        // Defaults are already in state and the app stays usable, but nothing may be
+        // written back: this session is read-only rather than destructive.
+        if (alive) readFailed.current = true;
+      });
     return () => {
       alive = false;
     };
   }, [fallbackApi]);
 
   useEffect(() => {
-    if (!loaded) return; // never persist the defaults over a real stored value
-    AsyncStorage.setItem(KEY, JSON.stringify(settings)).catch(() => {});
     setApiBase(settings.apiBase);
+    if (!loaded || readFailed.current) return; // never persist over a real stored value
+    AsyncStorage.setItem(KEY, JSON.stringify(settings)).catch(() => {});
   }, [settings, loaded]);
 
+  /**
+   * Accepts a value or an updater. The value form reads the render closure, so two
+   * taps landing in one frame lose the first — pressing two dictionary chips together
+   * discarded one and turned the other off.
+   */
   const update = useCallback(
-    <K extends keyof Settings>(key: K, value: Settings[K]) =>
-      setSettings((s) => ({ ...s, [key]: value })),
+    <K extends keyof Settings>(
+      key: K,
+      value: Settings[K] | ((prev: Settings) => Settings[K]),
+    ) =>
+      setSettings((s) => ({
+        ...s,
+        [key]: typeof value === "function" ? (value as (p: Settings) => Settings[K])(s) : value,
+      })),
     [],
   );
 

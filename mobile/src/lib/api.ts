@@ -99,13 +99,29 @@ export class ApiError extends Error {
  * development we reuse the host Metro is already being served from — that is by
  * definition an address the device can reach. The user can override it in Settings,
  * which is the only reliable answer for a physical device on a different network.
+ *
+ * Parsed with `URL` rather than `split(":")`: the latter turned `exp://192.168.1.5:8081`
+ * into the host `exp` and `[::1]:8081` into `[`, both of which produce a base URL that
+ * fails every request with no hint as to why.
  */
 export function defaultApiBase(): string {
   const hostUri =
     Constants.expoConfig?.hostUri ??
     (Constants.expoGoConfig as { debuggerHost?: string } | undefined)?.debuggerHost;
-  const host = hostUri?.split(":")[0];
+  const host = hostUri ? parseHost(hostUri) : null;
   return host ? `http://${host}:8000` : "http://127.0.0.1:8000";
+}
+
+function parseHost(hostUri: string): string | null {
+  try {
+    const { hostname } = new URL(hostUri.includes("://") ? hostUri : `http://${hostUri}`);
+    if (!hostname) return null;
+    // `hostname` KEEPS the brackets on an IPv6 literal, so only an unbracketed one
+    // needs them added — wrapping unconditionally yields `http://[[fe80::1]]:8000`.
+    return hostname.includes(":") && !hostname.startsWith("[") ? `[${hostname}]` : hostname;
+  } catch {
+    return null;
+  }
 }
 
 let apiBase = defaultApiBase();
@@ -115,7 +131,42 @@ export const setApiBase = (url: string) => {
   apiBase = url.replace(/\/+$/, "");
 };
 
-async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+/**
+ * A 200 is not a contract. The server can be replaced by a captive portal, a proxy
+ * error envelope or a different version of itself, and an unchecked `as T` turns all
+ * three into a blank screen with no error — the reader is told nothing at all.
+ */
+function isSearchResponse(b: unknown): b is SearchResponse {
+  const o = b as SearchResponse;
+  return (
+    !!o &&
+    typeof o === "object" &&
+    typeof o.matched === "number" &&
+    typeof o.returned === "number" &&
+    typeof o.normalized === "string" &&
+    Array.isArray(o.roots) &&
+    Array.isArray(o.groups)
+  );
+}
+
+function isDictionaryList(b: unknown): b is Dictionary[] {
+  return (
+    Array.isArray(b) &&
+    b.every((d) => d && typeof d.slug === "string" && typeof d.title_ar === "string")
+  );
+}
+
+function isFullEntry(b: unknown): b is FullEntry {
+  const o = b as FullEntry;
+  return !!o && typeof o === "object" && typeof o.id === "number" && typeof o.body === "string";
+}
+
+async function getJson<T>(
+  path: string,
+  signal: AbortSignal | undefined,
+  guard: (b: unknown) => b is T,
+  what: string,
+): Promise<T> {
   const res = await fetch(`${apiBase}${path}`, {
     signal,
     headers: { accept: "application/json" },
@@ -130,7 +181,16 @@ async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
     }
     throw new ApiError(res.status, detail);
   }
-  return (await res.json()) as T;
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch {
+    throw new ApiError(res.status, `${apiBase} did not return JSON`);
+  }
+  if (!guard(body)) {
+    throw new ApiError(res.status, `unexpected ${what} from ${apiBase}`);
+  }
+  return body;
 }
 
 export function search(
@@ -142,20 +202,14 @@ export function search(
   if (params.dicts?.length) qs.set("dicts", params.dicts.join(","));
   if (params.limit) qs.set("limit", String(params.limit));
   if (params.offset) qs.set("offset", String(params.offset));
-  return getJson<SearchResponse>(`/search?${qs}`, signal);
+  return getJson(`/search?${qs}`, signal, isSearchResponse, "search response");
 }
 
 export const getDictionaries = (signal?: AbortSignal) =>
-  getJson<Dictionary[]>("/dictionaries", signal);
+  getJson("/dictionaries", signal, isDictionaryList, "dictionary list");
 
 export const getEntry = (id: number, signal?: AbortSignal) =>
-  getJson<FullEntry>(`/entry/${id}`, signal);
-
-export const getHealth = (signal?: AbortSignal) =>
-  getJson<{ status: string; entries: number; translation: { configured: boolean } }>(
-    "/health",
-    signal,
-  );
+  getJson(`/entry/${id}`, signal, isFullEntry, "entry");
 
 export type TranslateEvent =
   | { type: "start"; lang: Lang; model: string; source_chars: number }
@@ -166,11 +220,33 @@ export type TranslateEvent =
   | { type: "done"; cached: boolean; chars: number; model?: string };
 
 /**
+ * No event within this long means the stream is wedged.
+ *
+ * Two windows, not one. The server emits `start` the moment it accepts the request,
+ * so silence before it means we never really connected — 30s is already generous.
+ * The `start`→first-`delta` gap is the model thinking and legitimately runs 45–70s,
+ * so the between-events window has to be several times that or a healthy translation
+ * gets killed. Without any timeout at all a black-holed socket hangs forever: Android
+ * OkHttp is configured with 0 (infinite) timeouts.
+ */
+const CONNECT_STALL_MS = 30_000;
+const STREAM_STALL_MS = 180_000;
+
+/** A body with no event separator this far in is not an event stream. */
+const MAX_BUFFER = 1_048_576;
+
+/**
  * Stream a translation, invoking `onEvent` per server-sent event.
  *
  * Parsed by hand: EventSource does not exist in React Native, only does GET, and
  * cannot be aborted cleanly. A chunk boundary can land mid-event, so whatever follows
  * the last blank-line separator stays buffered.
+ *
+ * Resolving is a promise that the translation *finished*, so every way of ending
+ * without one throws: a non-SSE content type, a body that yields no events at all, and
+ * a connection that closes before the server's terminal `done`. Treating "the stream
+ * ended" as "the translation is complete" rendered a truncated article as finished
+ * prose, and rendered a 500 as nothing whatsoever.
  */
 export async function translate(
   id: number,
@@ -178,39 +254,111 @@ export async function translate(
   onEvent: (e: TranslateEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await streamingFetch(`${apiBase}/entry/${id}/translate?lang=${lang}`, {
-    method: "POST",
-    headers: { accept: "text/event-stream" },
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    throw new ApiError(res.status, `translation unavailable (${res.status})`);
+  // Composed so a stall can abort the socket without the caller's signal being aborted;
+  // the two cases have to stay distinguishable, since only one of them is an error.
+  const internal = new AbortController();
+  const forward = () => internal.abort();
+  if (signal) {
+    if (signal.aborted) return;
+    signal.addEventListener("abort", forward);
   }
+  let stalled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const arm = (ms: number) => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      stalled = true;
+      internal.abort();
+    }, ms);
+  };
 
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const parts = buffer.split("\n\n");
-      buffer = parts.pop() ?? "";
-      for (const part of parts) {
-        for (const line of part.split("\n")) {
-          if (!line.startsWith("data:")) continue;
+    arm(CONNECT_STALL_MS);
+    const res = await streamingFetch(`${apiBase}/entry/${id}/translate?lang=${lang}`, {
+      method: "POST",
+      headers: { accept: "text/event-stream" },
+      signal: internal.signal,
+    });
+
+    if (!res.ok) {
+      // The server's own detail is far more useful than the status: read it before
+      // throwing, and drain the body either way so the native request can finish.
+      let detail = `translation unavailable (${res.status})`;
+      try {
+        const body = await res.json();
+        if (typeof body?.detail === "string") detail = body.detail;
+      } catch {
+        /* non-JSON error body */
+      }
+      throw new ApiError(res.status, detail);
+    }
+    const ctype = res.headers.get("content-type") ?? "";
+    if (!ctype.includes("text/event-stream")) {
+      throw new ApiError(res.status, "the server did not return a translation stream");
+    }
+    if (!res.body) {
+      throw new ApiError(res.status, "the translation stream was empty");
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let events = 0;
+    let sawTerminal = false;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        // Normalised because a rewriting proxy may deliver CRLF, which would make every
+        // separator invisible to the split and silently drop the entire translation.
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+        if (buffer.length > MAX_BUFFER && !buffer.includes("\n\n")) {
+          throw new ApiError(res.status, "the server did not return a translation stream");
+        }
+        const parts = buffer.split("\n\n");
+        buffer = parts.pop() ?? "";
+        for (const part of parts) {
+          // An event's data may be split over several `data:` lines, which are joined
+          // with newlines to form one payload — parsing them separately loses the event.
+          const data = part
+            .split("\n")
+            .filter((l) => l.startsWith("data:"))
+            .map((l) => l.slice(5).trim())
+            .join("\n");
+          if (!data) continue;
+          let event: TranslateEvent;
           try {
-            onEvent(JSON.parse(line.slice(5).trim()) as TranslateEvent);
+            event = JSON.parse(data) as TranslateEvent;
           } catch {
-            /* a malformed event must not abort a translation already in progress */
+            continue; /* a malformed event must not abort a translation in progress */
           }
+          events += 1;
+          arm(STREAM_STALL_MS);
+          if (event.type === "done" || event.type === "cached") sawTerminal = true;
+          onEvent(event);
         }
       }
+    } finally {
+      // `releaseLock` does NOT close the connection — cancel does. Abort happens to work
+      // because expo/fetch wires the signal to the native task, but a reader left
+      // uncancelled here would hold a live socket.
+      reader.cancel().catch(() => {});
     }
+
+    if (!events) {
+      throw new ApiError(200, "the server did not return a translation stream");
+    }
+    if (!sawTerminal) {
+      throw new ApiError(200, "الترجمة انقطعت قبل اكتمالها · the translation was cut off");
+    }
+  } catch (e) {
+    if (stalled) {
+      throw new ApiError(408, "لم يستجب الخادم · the server stopped responding");
+    }
+    if (signal?.aborted) return; // the caller cancelled; not an error
+    throw e;
   } finally {
-    // Release the lock even if the caller aborts mid-stream, or the connection is
-    // held open until GC.
-    reader.releaseLock();
+    if (timer) clearTimeout(timer);
+    signal?.removeEventListener("abort", forward);
   }
 }

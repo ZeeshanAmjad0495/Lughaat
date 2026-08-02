@@ -1,6 +1,8 @@
 import { useState } from "react";
 import {
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -8,6 +10,7 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { Dictionary } from "../lib/api";
 import {
   isDictionaryOn,
@@ -21,7 +24,10 @@ interface Props {
   visible: boolean;
   settings: Settings;
   dictionaries: Dictionary[];
-  onChange: <K extends keyof Settings>(key: K, value: Settings[K]) => void;
+  onChange: <K extends keyof Settings>(
+    key: K,
+    value: Settings[K] | ((prev: Settings) => Settings[K]),
+  ) => void;
   onClose: () => void;
   c: Palette;
 }
@@ -35,6 +41,7 @@ export function SettingsSheet({
   c,
 }: Props) {
   const [apiDraft, setApiDraft] = useState(settings.apiBase);
+  const insets = useSafeAreaInsets();
   const s = styles(c);
   const slugs = dictionaries.map((d) => d.slug);
 
@@ -53,9 +60,22 @@ export function SettingsSheet({
       transparent
       onRequestClose={onClose}     // Android hardware back
     >
-      <Pressable style={s.scrim} onPress={onClose} accessibilityRole="button">
-        <Pressable style={s.panel} onPress={(e) => e.stopPropagation()}>
-          <ScrollView keyboardShouldPersistTaps="handled">
+      {/* The panel is bottom-anchored and the API address is its last field, so on a
+          phone the keyboard covers both it and Done — the one control that fixes a
+          broken connection, unreachable exactly when the connection is broken. */}
+      <KeyboardAvoidingView
+        style={s.fill}
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
+      >
+        <Pressable style={s.scrim} onPress={onClose} accessibilityRole="button">
+          {/* A responder claim rather than a nested Pressable: react-native-web renders
+              Pressable as <button>, and a button inside a button is invalid HTML that
+              React logs on every open. Blocking the responder has the same effect. */}
+          <View
+            style={[s.panel, { paddingBottom: SPACE.xl + insets.bottom }]}
+            onStartShouldSetResponder={() => true}
+          >
+            <ScrollView keyboardShouldPersistTaps="handled">
             <Text style={s.title}>الإعدادات</Text>
 
             <Text style={s.label}>لغة الترجمة · Translation language</Text>
@@ -84,7 +104,9 @@ export function SettingsSheet({
                     key={d.slug}
                     style={[s.chip, on && s.chipOn]}
                     onPress={() =>
-                      onChange("dicts", toggleDictionary(settings.dicts, slugs, d.slug))
+                      onChange("dicts", (prev) =>
+                        toggleDictionary(prev.dicts, slugs, d.slug),
+                      )
                     }
                     accessibilityRole="button"
                     accessibilityState={{ selected: on }}
@@ -135,21 +157,26 @@ export function SettingsSheet({
             <Pressable style={s.done} onPress={onClose} accessibilityRole="button">
               <Text style={s.doneText}>تم · Done</Text>
             </Pressable>
-          </ScrollView>
+            </ScrollView>
+          </View>
         </Pressable>
-      </Pressable>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }
 
 const styles = (c: Palette) =>
   StyleSheet.create({
+    fill: { flex: 1 },
     scrim: { flex: 1, backgroundColor: c.scrim, justifyContent: "flex-end" },
     panel: {
       backgroundColor: c.paperRaised,
       borderTopLeftRadius: 10,
       borderTopRightRadius: 10,
-      padding: SPACE.xl,
+      paddingHorizontal: SPACE.xl,
+      paddingTop: SPACE.xl,
+      // paddingBottom is applied inline from the safe-area inset: the modal renders
+      // outside the app's SafeAreaView, so Done sat flush against the home indicator.
       maxHeight: "88%",
     },
     title: {
