@@ -137,7 +137,7 @@ The printed `page` is nullable in the source.
   `inert` would be the stronger guarantee.
 - Root resolution is **73% top-1** on a hard hand-built set, with the correct root
   present in the candidate list 36/37 times. The residual misses are one class:
-  normalization folds أ/إ/آ → ا, so hamzated روots like نأم collapse onto نام and
+  normalization folds أ/إ/آ → ا, so hamzated roots like نأم collapse onto نام and
   outrank the hollow نوم for `نائم`. Fixing it means unfolding hamza, which contradicts
   the spec's matching rules — left as a deliberate tradeoff.
 - The corpus analyzer (offline path) measured 56.8% recall@1 before the shape rules
