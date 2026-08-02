@@ -24,3 +24,10 @@ web/dist/
 web/dev-dist/
 web/.playwright-mcp/
 .playwright-mcp/
+
+# Expo
+mobile/node_modules/
+mobile/.expo/
+mobile/dist/
+mobile/ios/
+mobile/android/

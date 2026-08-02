@@ -246,8 +246,34 @@ Headwords are rubricated in madder, following the manuscript convention.
 Urdu renders in Noto Nastaliq Urdu, fetched on demand and deliberately excluded from the
 service-worker precache — most readers never switch to Urdu and it is 156 KB.
 
+## Native app (`mobile/`)
+
+Expo SDK 57 / React Native 0.86, TypeScript. An **API client** — there is no on-device
+corpus, so no packs to ship, size or keep in sync.
+
+```bash
+cd mobile && npm install
+npm run fonts        # Amiri + Nastaliq TTFs (RN cannot use the web app's woff2)
+npm start            # then i / a / w
+npm test             # 14 tests
+```
+
+- **Streaming uses `expo/fetch`, not the global `fetch`.** React Native's fetch is
+  XHR-backed and its Response has no `body`, so an SSE stream cannot be read
+  incrementally through it. `expo/fetch` returns a real `ReadableStream`. Verified
+  end to end: a translation streamed and cached in 69 s, and the second request
+  returned from cache in **104 ms**.
+- **The API address is a setting.** `localhost` is wrong on every physical device and
+  on the Android emulator, so the default is derived from the host Metro is already
+  served from — by definition an address the device can reach — and is overridable.
+  Cleartext to a local IP is enabled for both platforms; without it the OS blocks it.
+- Same design language as the web client, same tokens including the contrast-corrected
+  `inkFaint` and `controlBorder`, same 44 px touch targets, same Arabic-Indic numerals.
+- The dictionary-toggle rules are ported *with* their bug history, and the tests come
+  with them: a port is exactly where a fixed defect quietly returns.
+
 ## Next
 
-The Expo app. `web/src/lib/normalize.ts` is already the shared contract — it passes the
-same golden fixture as the Python implementation, which is what makes offline search
-safe to build.
+Remaining dictionaries (Tāj al-ʿArūs 7030, al-Qāmūs 7283, Kitāb al-ʿAyn 1682, …) — the
+registry plus one parser per book is all each needs. Lane's Lexicon is not on turath;
+see `corpus/sources.md` for the source and its licence.
