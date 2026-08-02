@@ -175,6 +175,38 @@ def morphological_support(root: str, surface: str) -> float:
     return 0.0
 
 
+#: A defective root's final radical is written inconsistently across editions: the same
+#: root appears as بكى in al-Sihah and بكا in Lisan. Our normalization folds ى -> ي but
+#: leaves ا alone, so the two never met and 80 al-Sihah roots looked absent from Lisan
+#: that are simply spelled differently — 45% of the apparent gap between the two books.
+WEAK_FINALS = "اوي"
+
+
+def weak_final_variants(root: str) -> list[str]:
+    """Other spellings of `root` differing only in its final weak radical."""
+    if len(root) < 2 or root[-1] not in WEAK_FINALS:
+        return []
+    return [root[:-1] + w for w in WEAK_FINALS if w != root[-1]]
+
+
+def _expand_weak_finals(roots: list[str], attested: set[str]) -> list[str]:
+    """Append attested final-weak spellings, after the exact roots.
+
+    Order matters and is the whole reason this is not simply folded into
+    `normalize_root`: ق.ر.ا (to read) and ق.ر.ي (to entertain a guest) are genuinely
+    different roots, so a variant must never displace an exact match — it is offered
+    below it, where the reader can see both headwords and judge.
+    """
+    out = list(roots)
+    seen = set(roots)
+    for root in roots:
+        for v in weak_final_variants(root):
+            if v in attested and v not in seen:
+                seen.add(v)
+                out.append(v)
+    return out
+
+
 def _radicals_present(root: str, surface: str) -> bool:
     """Whether `root`'s radicals appear in order within `surface`.
 
@@ -396,6 +428,10 @@ def search(
             return SearchResult(q, normalized, mode, [], [], 0, 0, limit, offset, status, explicit_root)
 
         wanted = [r.root for r in roots]
+        # Nothing should be unreachable because two editions spell a defective root's
+        # final radical differently.
+        if corpus_analyzer is not None:
+            wanted = _expand_weak_finals(wanted, set(corpus_analyzer.known_roots))
         where = f"e.root IN ({','.join('?' * len(wanted))})"
         groups, returned, matched = _group(
             conn, dict_rows, where, wanted, limit, offset, root_rank=wanted

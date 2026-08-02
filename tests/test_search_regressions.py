@@ -208,3 +208,47 @@ class TestResultOrdering(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCrossDictionaryReach(Base):
+    """Roots must not be unreachable because two editions spell them differently."""
+
+    def test_defective_roots_reach_both_dictionaries(self) -> None:
+        """al-Sihah writes بكى (-> بكي); Lisan writes بكا. Same root, and before the
+        weak-final expansion a search found one book and silently missed the other."""
+        for q in ("بكى", "بغى", "ثوى", "رمى"):
+            with self.subTest(q):
+                slugs = {g.slug for g in self.find(q).groups}
+                self.assertEqual(slugs, {"al-sihah", "lisan-al-arab"}, f"{q} -> {slugs}")
+
+    def test_exact_root_is_never_displaced_by_a_variant(self) -> None:
+        """ق.ر.ا and ق.ر.ي are different roots, so a variant is offered BELOW the exact
+        match, never in place of it."""
+        from lughat.search import weak_final_variants
+
+        self.assertEqual(sorted(weak_final_variants("بكي")), ["بكا", "بكو"])
+        self.assertEqual(weak_final_variants("كتب"), [])
+        r = self.find("جذر:كتب")
+        self.assertTrue(r.groups)
+        for g in r.groups:
+            self.assertEqual(g.entries[0].root, "كتب")
+
+    def test_sihah_roots_are_mostly_reachable_in_lisan(self) -> None:
+        """Lisan incorporates al-Sihah, so a large gap means we are losing entries."""
+        import sqlite3 as _sq
+
+        from lughat.search import weak_final_variants
+
+        conn = _sq.connect(f"file:{DB}?mode=ro", uri=True)
+        sr = {r[0] for r in conn.execute(
+            "SELECT DISTINCT e.root FROM entries e JOIN dictionaries d ON d.id=e.dict_id"
+            " WHERE d.slug='al-sihah'")}
+        lr = {r[0] for r in conn.execute(
+            "SELECT DISTINCT e.root FROM entries e JOIN dictionaries d ON d.id=e.dict_id"
+            " WHERE d.slug='lisan-al-arab'")}
+        conn.close()
+        unreachable = {
+            r for r in sr - lr if not (set(weak_final_variants(r)) & lr)
+        }
+        # Was 185 before the باب-synthesis fix and the weak-final expansion.
+        self.assertLess(len(unreachable) / len(sr), 0.02, f"{len(unreachable)} unreachable")

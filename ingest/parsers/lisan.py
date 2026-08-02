@@ -218,13 +218,24 @@ def _missing_babs(stream, matches, cutoff, crumbs) -> list[tuple[int, int, str]]
         lo, hi = present[before[-1]], present[after[0]]
         if lo >= hi:
             continue
+        # Open the section where a RUN of same-final-radical roots begins, not at the
+        # first stray occurrence. Opening on the first hit put the synthesised ث
+        # section inside باب التاء, so every ت-final root after it (بيت، بهت، بخت …)
+        # inherited باب ث, failed the radical test, and was discarded as prose. The
+        # fix for a missing section must not cost the section before it.
+        window = [
+            (m.start(), normalize_root(strip_tashkeel(m.group(1)).strip("ًٌٍَُِّْـ")))
+            for m in matches
+            if lo < m.start() < hi and m.start() >= cutoff
+        ]
+        window = [(pos, r) for pos, r in window if r and ARABIC_ONLY.fullmatch(r)]
+
+        RUN, NEEDED = 10, 6
         first = None
-        for m in matches:
-            if not lo < m.start() < hi or m.start() < cutoff:
-                continue
-            bare = strip_tashkeel(m.group(1)).strip("ًٌٍَُِّْـ")
-            if ARABIC_ONLY.fullmatch(bare) and _ends_with(normalize_root(bare), letter):
-                first = m.start()
+        for i in range(len(window) - RUN + 1):
+            hits = sum(1 for _, r in window[i:i + RUN] if _ends_with(r, letter))
+            if hits >= NEEDED and _ends_with(window[i][1], letter):
+                first = window[i][0]
                 break
         if first is not None:
             out.append((first, 1, letter))
