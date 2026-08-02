@@ -22,6 +22,9 @@ export function SettingsSheet({
   returnFocusTo,
 }: Props) {
   const panel = useRef<HTMLDivElement>(null);
+  // Read through a ref so the effect below can have an EMPTY dependency array.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const tabbables = useCallback(
     () => Array.from(panel.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? []),
@@ -35,7 +38,7 @@ export function SettingsSheet({
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (e.key !== "Tab") return;
@@ -65,7 +68,12 @@ export function SettingsSheet({
       document.removeEventListener("keydown", onKey);
       previous?.focus?.();
     };
-  }, [onClose, returnFocusTo, tabbables]);
+    // EMPTY on purpose. Depending on `onClose` re-subscribed on every App render —
+    // and each teardown restored focus to the settings button OUTSIDE the dialog while
+    // each setup re-focused the first control. One chip activation cost three full
+    // cycles, and a background search landing moved focus with no user action at all.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const slugs = dictionaries.map((d) => d.slug);
 
@@ -108,9 +116,7 @@ export function SettingsSheet({
                 key={d.slug}
                 className="chip"
                 aria-pressed={isDictionaryOn(settings.dicts, d.slug)}
-                // Shared with the header chips. The local version here skipped
-                // materialising the implicit "all" set, so a click left this chip's own
-                // pressed state unchanged and silently deselected a different one.
+                // Shared with the header chips.
                 onClick={() =>
                   onChange("dicts", toggleDictionary(settings.dicts, slugs, d.slug))
                 }
@@ -121,8 +127,7 @@ export function SettingsSheet({
             ))}
           </div>
           <p className="field__hint">
-            اختيار لا شيء يعني الكل —{" "}
-            <span className="ltr">deselecting everything searches all dictionaries.</span>
+            <span className="ltr">At least one dictionary stays selected.</span>
           </p>
         </div>
 

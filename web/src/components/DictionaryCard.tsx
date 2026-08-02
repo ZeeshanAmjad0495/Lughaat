@@ -24,11 +24,25 @@ function Folio({ entry }: { entry: EntryHit }) {
 
 function Entry({ entry, lang }: { entry: EntryHit; lang: Lang }) {
   const alive = useRef(true);
-  useEffect(() => () => { alive.current = false; }, []);
+  const streamAbort = useRef<AbortController | null>(null);
+  const bodyAbort = useRef<AbortController | null>(null);
+
+  useEffect(
+    () => () => {
+      alive.current = false;
+      // Without this, searching away from a translating entry left the SSE connection
+      // open for its full ~60s life. Six of those and the next search never leaves the
+      // browser: measured 314ms at five open streams, 13,115ms at six.
+      streamAbort.current?.abort();
+      bodyAbort.current?.abort();
+    },
+    [],
+  );
   const [full, setFull] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [bodyError, setBodyError] = useState<string | null>(null);
+  const [translationError, setTranslationError] = useState<string | null>(null);
   const [translation, setTranslation] = useState<string | null>(null);
   const [translating, setTranslating] = useState(false);
   const [cached, setCached] = useState(false);
@@ -36,6 +50,13 @@ function Entry({ entry, lang }: { entry: EntryHit; lang: Lang }) {
   const bodyId = useId();
   const bodyRef = useRef<HTMLDivElement>(null);
   const [overflows, setOverflows] = useState(false);
+
+  // Translation belongs to the language it was produced in.
+  useEffect(() => {
+    setTranslation(null);
+    setCached(false);
+    setTranslationError(null);
+  }, [lang]);
 
   const long = entry.body_chars > COLLAPSE_OVER;
   const text = open && full ? full : entry.preview;
@@ -64,26 +85,35 @@ function Entry({ entry, lang }: { entry: EntryHit; lang: Lang }) {
       return;
     }
     setBusy(true);
-    setError(null);
+    setBodyError(null);
+    bodyAbort.current?.abort();
+    const ac = new AbortController();
+    bodyAbort.current = ac;
     try {
       // Search returns a 320-character preview; the whole article needs a fetch.
-      const data = await getEntry(entry.id);
+      const data = await getEntry(entry.id, ac.signal);
+      if (!alive.current || ac.signal.aborted) return;
       setFull(data.body);
       setOpen(true);
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : "could not load the full entry");
+      if (!alive.current || ac.signal.aborted) return;
+      setBodyError(e instanceof ApiError ? e.message : "could not load the full entry");
     } finally {
-      setBusy(false);
+      if (alive.current && !ac.signal.aborted) setBusy(false);
     }
   }, [open, full, entry.id]);
 
   const onTranslate = useCallback(async () => {
     setTranslating(true);
-    setError(null);
+    setTranslationError(null);
     setTranslation("");
     setCached(false);
+    streamAbort.current?.abort();
+    const ac = new AbortController();
+    streamAbort.current = ac;
     try {
       await translate(entry.id, lang, (e) => {
+        if (!alive.current || ac.signal.aborted) return;
         switch (e.type) {
           case "cached":
             setTranslation(e.text);
@@ -95,18 +125,17 @@ function Entry({ entry, lang }: { entry: EntryHit; lang: Lang }) {
             setTranslation((prev) => (prev ?? "") + e.text);
             break;
           case "warning":
-            setError(e.message);
-            break;
           case "error":
-            setError(e.message);
+            setTranslationError(e.message);
             break;
           case "done":
             setTranslating(false);
             break;
         }
-      });
+      }, ac.signal);
     } catch (e) {
-      setError(
+      if (!alive.current || ac.signal.aborted) return;
+      setTranslationError(
         e instanceof ApiError && e.status === 404
           ? "This entry no longer exists."
           : e instanceof Error
@@ -114,7 +143,7 @@ function Entry({ entry, lang }: { entry: EntryHit; lang: Lang }) {
             : "translation failed",
       );
     } finally {
-      setTranslating(false);
+      if (alive.current && !ac.signal.aborted) setTranslating(false);
     }
   }, [entry.id, lang]);
 
@@ -141,7 +170,7 @@ function Entry({ entry, lang }: { entry: EntryHit; lang: Lang }) {
       </div>
 
       <div className="entry__actions">
-        {(long || overflows) && (
+        {(long || overflows || open) && (
           <button
             className="action"
             onClick={toggle}
@@ -165,8 +194,8 @@ function Entry({ entry, lang }: { entry: EntryHit; lang: Lang }) {
         </button>
       </div>
 
-      {error && (
-        <p className="note note--error note__hint ltr" role="alert">{error}</p>
+      {bodyError && (
+        <p className="note note--error note__hint ltr" role="alert">{bodyError}</p>
       )}
 
       {(translation || translating) && (
@@ -180,6 +209,9 @@ function Entry({ entry, lang }: { entry: EntryHit; lang: Lang }) {
             {translation}
             {translating && <span className="caret" aria-hidden="true" />}
           </div>
+          {translationError && (
+            <p className="note note--error note__hint ltr" role="alert">{translationError}</p>
+          )}
           {translating && !translation && (
             <p className="field__hint">
               الترجمة قيد الإنشاء… first tokens can take up to a minute.

@@ -49,15 +49,43 @@ export function toggleDictionary(
   all: string[],
   slug: string,
 ): string[] {
-  const base = current.length ? current : all;
-  const next = base.includes(slug) ? base.filter((s) => s !== slug) : [...base, slug];
-  // Collapse back to the "all" sentinel so the two representations stay canonical.
-  return next.length === all.length ? [] : next;
+  if (!all.length || !all.includes(slug)) return current;
+
+  // Reconcile against the live dictionary list first. A slug left behind by a
+  // dictionary that no longer exists made EVERY search return 400 permanently, with
+  // no way to recover from the UI — the toggle never dropped it because it only ever
+  // compared lengths.
+  const live = current.filter((s) => all.includes(s));
+  // A selection whose every slug has been retired is indistinguishable from no
+  // selection at all — and left as-is it renders every chip "off" while searching
+  // everything. Fall back to the all-sentinel.
+  const set = new Set(live.length ? live : all);
+
+  if (set.has(slug)) {
+    // Never empty the selection. Emptying it means "all" here, so unpressing the last
+    // chip silently reselected everything and left that chip reading pressed.
+    if (set.size === 1) return current.length ? current : [];
+    set.delete(slug);
+  } else {
+    set.add(slug);
+  }
+
+  const next = all.filter((s) => set.has(s));      // canonical order, deduplicated
+  return next.length === all.length ? [] : next;   // [] is the "all" sentinel
 }
 
 /** Whether `slug` is selected, honouring the empty-means-all convention. */
 export const isDictionaryOn = (current: string[], slug: string): boolean =>
   current.length === 0 || current.includes(slug);
+
+/** Drop slugs the corpus no longer contains. Returns `current` when nothing changed,
+ *  so it is safe to call from an effect without looping. */
+export function reconcileDictionaries(current: string[], all: string[]): string[] {
+  if (!current.length || !all.length) return current;
+  const live = current.filter((s) => all.includes(s));
+  if (live.length === current.length) return current;
+  return live.length && live.length < all.length ? live : [];
+}
 
 export function useSettings() {
   const [settings, setSettings] = useState<Settings>(read);

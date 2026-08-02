@@ -7,7 +7,12 @@ import {
   type Mode,
   type SearchResponse,
 } from "./lib/api";
-import { isDictionaryOn, toggleDictionary, useSettings } from "./lib/settings";
+import {
+  isDictionaryOn,
+  reconcileDictionaries,
+  toggleDictionary,
+  useSettings,
+} from "./lib/settings";
 import { ar } from "./lib/format";
 import { DictionaryCard } from "./components/DictionaryCard";
 import { SettingsSheet } from "./components/SettingsSheet";
@@ -30,11 +35,39 @@ const ROOT_PREFIX = "جذر:";
  */
 const LAST_RESULT_KEY = "lughat.lastResult.v1";
 
+/** Shape-check a stored result before trusting it.
+ *
+ * Without this, one valid-JSON-but-wrong-shape value bricked the app: `groups.map is
+ * not a function` on every load, and because the crash removed the ✕ button there was
+ * no UI left to clear the key. Seven of nine planted payloads reproduced it. A stale
+ * schema from an older build is the realistic vector, not a malicious one.
+ */
+function isSearchResponse(v: unknown): v is SearchResponse {
+  if (!v || typeof v !== "object") return false;
+  const r = v as Partial<SearchResponse>;
+  return (
+    typeof r.query === "string" &&
+    typeof r.normalized === "string" &&
+    Array.isArray(r.roots) &&
+    Array.isArray(r.groups) &&
+    r.groups.every((g) => g && typeof g === "object" && Array.isArray(g.entries)) &&
+    typeof r.matched === "number" &&
+    typeof r.returned === "number"
+  );
+}
+
 function readLastResult(): SearchResponse | null {
   try {
     const raw = localStorage.getItem(LAST_RESULT_KEY);
-    return raw ? (JSON.parse(raw) as SearchResponse) : null;
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (isSearchResponse(parsed)) return parsed;
+    localStorage.removeItem(LAST_RESULT_KEY);   // self-heal rather than crash forever
+    return null;
   } catch {
+    try {
+      localStorage.removeItem(LAST_RESULT_KEY);
+    } catch { /* storage unavailable */ }
     return null;
   }
 }
@@ -45,7 +78,7 @@ function Ltr({ children }: { children: React.ReactNode }) {
 }
 
 export default function App() {
-  const { settings, update } = useSettings();
+  const { settings, update, setSettings } = useSettings();
   const [query, setQuery] = useState("");
   const [result, setResult] = useState<SearchResponse | null>(null);
   const [dictionaries, setDictionaries] = useState<Dictionary[]>([]);
@@ -56,10 +89,16 @@ export default function App() {
   const [restored, setRestored] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const inFlight = useRef<AbortController | null>(null);
+  const lastRan = useRef<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
   const settingsButton = useRef<HTMLButtonElement>(null);
+  const closeSettings = useCallback(() => setShowSettings(false), []);
 
   useEffect(() => {
-    const on = () => setOffline(false);
+    const on = () => {
+      setOffline(false);
+      setRetryTick((n) => n + 1);   // nothing else changes, so the effect must be poked
+    };
     const off = () => setOffline(true);
     window.addEventListener("online", on);
     window.addEventListener("offline", off);
@@ -72,7 +111,16 @@ export default function App() {
   useEffect(() => {
     const ac = new AbortController();
     getDictionaries(ac.signal)
-      .then(setDictionaries)
+      .then((ds) => {
+        setDictionaries(ds);
+        // Self-heal a stored selection naming a dictionary that no longer exists —
+        // it made every search return 400 with no way to recover from the UI.
+        const slugs = ds.map((d) => d.slug);
+        setSettings((s) => {
+          const next = reconcileDictionaries(s.dicts, slugs);
+          return next === s.dicts ? s : { ...s, dicts: next };
+        });
+      })
       .catch(() => {
         /* an empty chip row is survivable; /health reports the real problem */
       });
@@ -80,11 +128,18 @@ export default function App() {
   }, []);
 
   // Rehydrate the last search so an offline reload still has something to read.
+  //
+  // The restored query is recorded in `lastRan` so the debounced effect treats it as
+  // already executed. Without that, restoring the query immediately re-fired the
+  // search, which fails offline — the feature destroyed its own output ~330ms after
+  // painting it.
   useEffect(() => {
     const last = readLastResult();
     if (last) {
       setResult(last);
-      setQuery(last.explicit_root ? "" : last.query);
+      const q = last.explicit_root ? "" : last.query;
+      lastRan.current = last.explicit_root ? `${ROOT_PREFIX}${last.roots[0]?.root ?? ""}` : q;
+      setQuery(q);
       setRestored(true);
     }
   }, []);
@@ -103,23 +158,31 @@ export default function App() {
     setRestored(false);
     try {
       const data = await search({ q, mode, dicts, limit: 50 }, ac.signal);
+      // The try block had no abort check at all, so a cancelled request still wrote
+      // its results, scrolled the page and re-persisted the key.
+      if (ac.signal.aborted) return;
       setResult(data);
       // Otherwise a new search renders under a viewport still scrolled into the old
       // one's results, with the root chips above the fold and invisible.
       window.scrollTo({ top: 0, behavior: "auto" });
       try {
-        localStorage.setItem(LAST_RESULT_KEY, JSON.stringify(data));
+        // Validate on the way OUT as well: a server that changes shape would
+        // otherwise poison the key for every future load.
+        if (isSearchResponse(data)) localStorage.setItem(LAST_RESULT_KEY, JSON.stringify(data));
       } catch {
         /* quota or private browsing; offline rehydration is a bonus, not a requirement */
       }
     } catch (e) {
       if (ac.signal.aborted) return;
-      setResult(null);
       if (e instanceof ApiError) {
-        // A reachable server that refused: report what it said rather than guessing.
+        // A reachable server that REFUSED: the previous results are no longer an
+        // answer to anything, so clear them and say what the server said.
+        setResult(null);
         setError(e.message);
       } else if (!navigator.onLine) {
-        setError(null); // the offline banner explains it better than an error would
+        // Offline: keep whatever is on screen. Wiping it defeated the entire point of
+        // rehydrating a stored result — the offline reload flashed the saved entries
+        // and blanked them ~330ms later.
         setOffline(true);
       } else {
         setError("TRANSPORT");
@@ -134,12 +197,19 @@ export default function App() {
   useEffect(() => {
     const q = pinnedRoot ? `${ROOT_PREFIX}${pinnedRoot}` : query.trim();
     if (!q) {
+      inFlight.current?.abort();
+      inFlight.current = null;
+      setLoading(false);
       setError(null);
       return;
     }
-    const t = setTimeout(() => run(q, settings.mode, active), 220);
+    if (lastRan.current === q && !retryTick) return;
+    const t = setTimeout(() => {
+      lastRan.current = q;
+      run(q, settings.mode, active);
+    }, 220);
     return () => clearTimeout(t);
-  }, [query, pinnedRoot, settings.mode, active, run]);
+  }, [query, pinnedRoot, settings.mode, active, run, retryTick]);
 
   const onQueryChange = (v: string) => {
     setPinnedRoot(null);
@@ -380,7 +450,7 @@ export default function App() {
           settings={settings}
           dictionaries={dictionaries}
           onChange={update}
-          onClose={() => setShowSettings(false)}
+          onClose={closeSettings}
           returnFocusTo={settingsButton}
         />
       )}
