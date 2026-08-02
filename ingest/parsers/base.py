@@ -45,11 +45,14 @@ class ParseReport:
     dropped_front_matter: int = 0
     dropped_stopword: int = 0
     dropped_prose: int = 0
+    dropped_frequency: int = 0
     entries: int = 0
     unique_roots: int = 0
     recovered_vocalized: int = 0
     dropped_vocalized_unsupported: int = 0
     empty_bodies: int = 0
+    synthesised_sections: list[str] = field(default_factory=list)
+    repaired_roots: list[str] = field(default_factory=list)
     structure_warnings: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
@@ -58,9 +61,11 @@ class ParseReport:
             f"unique_roots={self.unique_roots} "
             f"dropped(front_matter={self.dropped_front_matter}, "
             f"stopword={self.dropped_stopword}, prose={self.dropped_prose}, "
+            f"frequency={self.dropped_frequency}, "
             f"unsupported_vocalized={self.dropped_vocalized_unsupported}) "
             f"recovered_vocalized={self.recovered_vocalized} "
             f"empty_bodies={self.empty_bodies} "
+            f"repaired={len(self.repaired_roots)} "
             f"warnings={len(self.structure_warnings)}"
         )
 
@@ -163,9 +168,16 @@ class Breadcrumbs:
         headings: list[dict[str, Any]],
         stream: "PageStream",
         max_level: int = 2,
+        extra: list[tuple[int, int, str]] | None = None,
     ) -> None:
+        """`extra` injects synthesised (offset, level, title) sections.
+
+        Used where the source's own index is incomplete: Lisan has no level-1 heading
+        for ث or ح at all, so ~450 entries inherit the previous letter's باب and can
+        never satisfy a constraint derived from it.
+        """
         by_index = {tid: off for off, tid in stream.marks}
-        anchored: list[tuple[int, int, str]] = []  # (offset, level, title)
+        anchored: list[tuple[int, int, str]] = list(extra or [])  # (offset, level, title)
         for i, h in enumerate(headings, start=1):
             level, title = h.get("level") or 0, str(h.get("title") or "").strip()
             if not title or level > max_level:

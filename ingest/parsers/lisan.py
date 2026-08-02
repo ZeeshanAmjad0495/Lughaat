@@ -110,22 +110,115 @@ def _bab_radical(crumb: str | None) -> str | None:
     return radical_of_section(crumb.split(" > ", 1)[0])
 
 
+#: Letters the lexica FILE together even though they are distinct characters.
+#: باب الهمزة holds every hamza-bearing root, so ء, ؤ and ئ belong with ا there — our
+#: normalization folds أ/إ/آ to ا but leaves the carrier forms alone, and comparing the
+#: raw letters made 1,231 correctly-filed entries look misfiled.
+FILING_EQUIV: tuple[frozenset[str], ...] = (
+    frozenset("اءؤئ"),
+    frozenset("وي"),   # Lisan's final section is the combined 'و- ي'
+)
+
+
+def _same_filing_letter(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    return any(a in group and b in group for group in FILING_EQUIV)
+
+
+def _starts_with(root: str, radical: str) -> bool:
+    return bool(root) and _same_filing_letter(root[0], radical)
+
+
+def _ends_with(root: str, radical: str) -> bool:
+    return bool(root) and _same_filing_letter(root[-1], radical)
+
+
 def _fits_section(root: str, crumb: str | None) -> bool:
     """Whether `root` is consistent with either radical its section implies.
 
     Lisan files entries by *last* radical (the level-1 letter) then *first* radical
     (فصل). Satisfying either is evidence of a genuine headword; satisfying neither
     marks running prose that happens to end in a colon.
-
-    The ث and ح sections are exempt: book 1687's headings index has **no level-1
-    entry** for either letter (it jumps ت -> ج -> خ), so those ~450 entries inherit
-    the previous letter's breadcrumb and cannot satisfy a constraint derived from it.
-    Rejecting them would discard real content to remove noise.
     """
-    if root.endswith(("ث", "ح")):
-        return True
     fasl, bab = _fasl_radical(crumb), _bab_radical(crumb)
-    return bool((fasl and root.startswith(fasl)) or (bab and root.endswith(bab)))
+    return bool((fasl and _starts_with(root, fasl)) or (bab and _ends_with(root, bab)))
+
+
+def _fits_both(root: str, crumb: str | None) -> bool:
+    """Stricter: consistent with BOTH radicals its section implies."""
+    fasl, bab = _fasl_radical(crumb), _bab_radical(crumb)
+    return bool(fasl and bab and _starts_with(root, fasl) and _ends_with(root, bab))
+
+
+#: A genuine root heads at most this many entries. Measured on book 1687: 9,279 roots
+#: occur once, 170 twice, 14 three times — then a junk tail (قال ×99, ويقال ×31,
+#: عمر ×30, علي ×17) of discourse markers and transmitter names.
+MAX_ENTRIES_PER_ROOT = 3
+
+#: How much of the body to search for the headword. A dictionary entry names its own
+#: headword in its opening words; a mid-article fragment does not.
+OPENING_CHARS = 80
+
+
+def _names_itself(root: str, body: str) -> bool:
+    """Whether the entry's opening actually mentions its own headword."""
+    return root in normalize_root(strip_tashkeel(body[:OPENING_CHARS]))
+
+
+#: The alphabetical order Lisan files its باب sections in, by last radical. Used to
+#: detect letters the source's index omits entirely.
+BAB_ORDER = "ابتثجحخدذرزسشصضطظعغفقكلمنهوي"
+
+
+def _missing_babs(stream, matches, cutoff, crumbs) -> list[tuple[int, int, str]]:
+    """Synthesise level-1 sections for letters the source index skips.
+
+    Detected structurally rather than hard-coded: walk the باب letters the index *does*
+    provide, and for each gap in the alphabetical sequence, find the run of candidate
+    roots ending in the missing letter and open a section at the first of them.
+    """
+    present: dict[str, int] = {}
+    for m in matches:
+        crumb = crumbs.at(m.start())
+        bab = _bab_radical(crumb)
+        if bab and bab not in present:
+            present[bab] = m.start()
+    if len(present) < 4:
+        return []
+
+    ordered = [c for c in BAB_ORDER if c in present]
+    out: list[tuple[int, int, str]] = []
+    for i, letter in enumerate(BAB_ORDER):
+        if letter in present:
+            continue
+        # Only fill a gap that sits BETWEEN two sections we actually have.
+        before = [c for c in BAB_ORDER[:i] if c in present]
+        after = [c for c in BAB_ORDER[i + 1:] if c in present]
+        if not before or not after:
+            continue
+        lo, hi = present[before[-1]], present[after[0]]
+        if lo >= hi:
+            continue
+        first = None
+        for m in matches:
+            if not lo < m.start() < hi or m.start() < cutoff:
+                continue
+            bare = strip_tashkeel(m.group(1)).strip("ًٌٍَُِّْـ")
+            if ARABIC_ONLY.fullmatch(bare) and _ends_with(normalize_root(bare), letter):
+                first = m.start()
+                break
+        if first is not None:
+            out.append((first, 1, letter))
+    return out
+
+
+# NOTE: synthesising the missing فصل sections the same way was tried and REVERTED.
+# Run-detection has to operate on raw candidate matches, which still include prose, so
+# it opened bogus sections (`فصل و` repeatedly); those then satisfied _fits_section for
+# more junk. Measured: entries 9,647 -> 10,228, warnings 1,171 -> 2,434, and acceptance
+# roots lost. The باب-level synthesis above works because a باب gap is detectable from
+# the heading sequence itself rather than from the data being filtered.
 
 
 def parse(book: dict[str, Any]) -> tuple[list[Entry], ParseReport]:
@@ -147,6 +240,14 @@ def parse(book: dict[str, Any]) -> tuple[list[Entry], ParseReport]:
             continue
         seen_starts.add(m.start(1))
         matches.append(m)
+
+    # Restore the باب sections the source index omits, then rebuild the breadcrumbs
+    # against them. Book 1687 jumps ت -> ج -> خ, so every ث- and ح-final root inherited
+    # the wrong letter and no radical constraint could be applied to ~450 entries.
+    synthetic = _missing_babs(stream, matches, cutoff, crumbs)
+    if synthetic:
+        crumbs = Breadcrumbs(book["indexes"]["headings"], stream, extra=synthetic)
+        report.synthesised_sections = [t for _, _, t in synthetic]
 
     kept: list[re.Match[str]] = []
     forms: dict[int, tuple[str, str]] = {}  # match start -> (headword, root)
@@ -210,6 +311,28 @@ def parse(book: dict[str, Any]) -> tuple[list[Entry], ParseReport]:
         )
     )
 
+    # A genuine root heads at most a handful of entries. Anything past that is a
+    # discourse marker or a transmitter name that the radical test lets through by
+    # coincidence — قال passes because it does start with ق and end with ل. Those
+    # false positives do not merely add junk: each one SPLITS the article it sits
+    # inside, so قال held 99 entries totalling tens of thousands of characters cut out
+    # of their real roots.
+    #
+    # Structural, not a spelling list: a real headword also names itself in its
+    # opening words, which a mid-article fragment never does.
+    from collections import Counter
+
+    counts = Counter(e.root for e in entries)
+    frequent = {r for r, n in counts.items() if n > MAX_ENTRIES_PER_ROOT}
+    if frequent:
+        before = len(entries)
+        entries = [
+            e for e in entries
+            if e.root not in frequent
+            or (_fits_both(e.root, e.breadcrumb) and _names_itself(e.root, e.body))
+        ]
+        report.dropped_frequency = before - len(entries)
+
     report.entries = len(entries)
     report.unique_roots = len({e.root for e in entries})
     report.empty_bodies = sum(1 for e in entries if not e.body)
@@ -224,12 +347,12 @@ def parse(book: dict[str, Any]) -> tuple[list[Entry], ParseReport]:
         first_radical = radical_of_section(parts[1]) if len(parts) > 1 else None
         if not e.root:
             continue
-        if first_radical and not e.root.startswith(first_radical):
+        if first_radical and not _starts_with(e.root, first_radical):
             report.structure_warnings.append(
                 f"{e.root!r} does not start with {first_radical!r} "
                 f"(crumb {e.breadcrumb!r}, logical page {e.logical_page})"
             )
-        elif last_radical and not e.root.endswith(last_radical):
+        elif last_radical and not _ends_with(e.root, last_radical):
             report.structure_warnings.append(
                 f"{e.root!r} does not end with {last_radical!r} "
                 f"(crumb {e.breadcrumb!r}, logical page {e.logical_page})"

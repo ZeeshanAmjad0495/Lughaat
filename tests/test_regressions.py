@@ -230,3 +230,108 @@ class TestNormalizeGaps(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCorpusQuality(unittest.TestCase):
+    """Defects found by auditing the built corpus, not the code."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        from ingest.turath import load_book
+
+        cls.lisan_raw = ROOT / "corpus" / "lisan-al-arab" / "raw.json"
+        cls.sihah_raw = ROOT / "corpus" / "al-sihah" / "raw.json"
+        if not cls.lisan_raw.exists():
+            raise unittest.SkipTest("corpus not downloaded")
+        cls.lisan, _ = load_book(cls.lisan_raw)
+        cls.sihah, _ = load_book(cls.sihah_raw)
+
+    def test_no_root_heads_an_implausible_number_of_entries(self) -> None:
+        """قال once held 99 entries — each one cut out of the article it sat inside."""
+        import collections
+
+        entries, report = lisan.parse(self.lisan)
+        counts = collections.Counter(e.root for e in entries)
+        worst = counts.most_common(1)[0]
+        self.assertLessEqual(worst[1], lisan.MAX_ENTRIES_PER_ROOT, f"{worst[0]} x{worst[1]}")
+        self.assertGreater(report.dropped_frequency, 200)
+
+    def test_discourse_markers_are_not_roots(self) -> None:
+        entries, _ = lisan.parse(self.lisan)
+        roots = {e.root for e in entries}
+        # Narrative markers and transmitter names that held 14-31 entries each.
+        for junk in ("ويقال", "وقال", "قيل", "الجوهري", "التهذيب", "عائشه",
+                     "ويروي", "الازهري", "قوله", "اراد"):
+            with self.subTest(junk):
+                self.assertNotIn(junk, roots)
+
+        # Asserted as an aggregate rather than a hand-listed blacklist, because that is
+        # what the filter actually guarantees: no token — genuine root or discourse
+        # marker — may head more than a handful of entries. Several survivors here are
+        # REAL roots (عمر، علي، سعد), which is exactly why a spelling list was the
+        # wrong tool.
+        import collections
+
+        counts = collections.Counter(e.root for e in entries)
+        for token in ("قال", "وقيل", "علي", "انس"):
+            with self.subTest(token):
+                self.assertLessEqual(counts.get(token, 0), 3)
+
+    def test_genuine_roots_survive_the_frequency_filter(self) -> None:
+        """The filter must cut junk without taking real articles with it."""
+        entries, _ = lisan.parse(self.lisan)
+        by_root = {}
+        for e in entries:
+            by_root.setdefault(e.root, []).append(e)
+        # عمر held 30 fragments; the survivor must be the real 28k-character article.
+        self.assertIn("عمر", by_root)
+        self.assertGreater(max(len(e.body) for e in by_root["عمر"]), 20_000)
+        for root in ("سعد", "قال"):
+            self.assertIn(root, by_root)
+
+    def test_missing_bab_sections_are_synthesised(self) -> None:
+        """Book 1687's index jumps ت -> ج -> خ, so ث and ح roots had no section."""
+        from ingest.parsers.base import radical_of_section
+
+        entries, report = lisan.parse(self.lisan)
+        self.assertEqual(sorted(report.synthesised_sections), ["ث", "ح"])
+        for letter in ("ث", "ح"):
+            with self.subTest(letter):
+                rooted = [e for e in entries if e.root.endswith(letter)]
+                correct = sum(
+                    1 for e in rooted
+                    if radical_of_section((e.breadcrumb or "").split(" > ")[0]) == letter
+                )
+                self.assertGreater(correct / max(len(rooted), 1), 0.9)
+
+    def test_hamza_forms_file_under_one_bab(self) -> None:
+        """باب الهمزة holds ء, ؤ and ئ alongside ا; comparing raw letters made 1,231
+        correctly-filed entries look misfiled."""
+        self.assertTrue(lisan._ends_with("الغرقئ", "ا"))
+        self.assertTrue(lisan._starts_with("ابا", "ا"))
+        self.assertFalse(lisan._ends_with("كتب", "ا"))
+
+    def test_corrupt_sihah_roots_are_corrected(self) -> None:
+        """The bracket says one word, the article defines another — all dot confusions."""
+        entries, report = sihah.parse(self.sihah)
+        roots = {e.root for e in entries}
+        for fixed in ("يرق", "جيل", "خطف", "جور", "دلهم", "يسم", "حلقن"):
+            with self.subTest(fixed):
+                self.assertIn(fixed, roots)
+        self.assertEqual(len(report.repaired_roots), len(sihah.ROOT_OVERRIDES) + 1)
+
+    def test_correcting_roots_does_not_clobber_correct_ones(self) -> None:
+        """Automatic detectors rewrote كتب -> كتت and بعث -> بغث. The override table
+        is hand-verified precisely so that cannot happen."""
+        entries, _ = sihah.parse(self.sihah)
+        roots = {e.root for e in entries}
+        for intact in ("كتب", "بعث", "حدث", "ربب", "دبب", "لحق", "ثني", "جزر"):
+            with self.subTest(intact):
+                self.assertIn(intact, roots)
+
+    def test_printed_headword_survives_a_root_correction(self) -> None:
+        """`headword` records the bracket as printed, so a repair stays visible."""
+        entries, _ = sihah.parse(self.sihah)
+        repaired = [e for e in entries if e.root == "يرق"]
+        self.assertTrue(repaired)
+        self.assertEqual(repaired[0].headword, "برق")

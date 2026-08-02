@@ -16,7 +16,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from lughat.normalize import normalize_root
+from lughat.normalize import normalize, normalize_root, strip_tashkeel
 
 ARABIC_ONLY = __import__('re').compile(r'[ء-ي]+')
 from .base import Breadcrumbs, Entry, PageStream, ParseReport, split_entries
@@ -40,6 +40,31 @@ CROSS_REF = re.compile(r"مادة\s*$")
 
 #: Bracketed tokens that are structural, not headwords.
 STOPWORDS = frozenset({"باب", "فصل", "تتمة", "خاتمة"})
+
+#: Roots the printed source gets wrong: the bracket says one word, the article defines
+#: another. Every case is a dot confusion (ب/ي/ت/ث/ن and ج/ح/خ are the same skeleton),
+#: which is what a digitisation of an old print gets wrong.
+#:
+#: Keyed by (logical page, printed root) so a correction is exact and cannot fire on a
+#: similar-looking entry elsewhere. Every pair below was verified by reading the raw
+#: page text; `headword` still records the bracket as printed, so the repair is visible.
+#:
+#: This is a hand-verified table ON PURPOSE. Three generations of automatic detector
+#: were tried — substring, first-word prefix, and whole-body rasm frequency — and
+#: produced 114, 95 and 43 "corrections" respectively, the overwhelming majority of
+#: them wrong (`كتب -> كتت`, `بعث -> بغث`, `حدث -> حدي`). Geminate roots collapse in
+#: their own articles (ر.ب.ب surfaces as الرَّبُّ), so "the root is absent from its own
+#: text" is not the signal it appears to be. Silently rewriting a correct root is worse
+#: than leaving a wrong one visible.
+ROOT_OVERRIDES: dict[tuple[int, str], str] = {
+    (3106, "برق"): "يرق",    # اليرقان مثل الارقان
+    (3293, "جبل"): "جيل",    # جيل من الناس
+    (2669, "خلف"): "خطف",    # الخطف: الاستلاب
+    (1218, "حور"): "جور",    # الجور: الميل عن القصد
+    (3803, "دمم"): "دلهم",   # ليلة مدلهمة
+    (4089, "بسم"): "يسم",    # الياسمين معروف
+    (4169, "حلق"): "حلقن",   # حلقن البسر
+}
 
 
 def parse(book: dict[str, Any]) -> tuple[list[Entry], ParseReport]:
@@ -81,6 +106,21 @@ def parse(book: dict[str, Any]) -> tuple[list[Entry], ParseReport]:
             breadcrumbs=crumbs,
         )
     )
+
+    # Correct roots the article itself contradicts. `headword` keeps the printed form,
+    # so the repair is visible rather than silent — that is what the two columns are for.
+    repaired = []
+    fixed: list[Entry] = []
+    for e in entries:
+        better = ROOT_OVERRIDES.get((e.logical_page, e.root))
+        if better:
+            repaired.append(f"{e.root} -> {better} (logical page {e.logical_page})")
+            e = Entry(root=better, headword=e.headword, body=e.body,
+                      logical_page=e.logical_page, vol=e.vol, page=e.page,
+                      breadcrumb=e.breadcrumb)
+        fixed.append(e)
+    entries = fixed
+    report.repaired_roots = repaired
 
     report.entries = len(entries)
     report.unique_roots = len({e.root for e in entries})

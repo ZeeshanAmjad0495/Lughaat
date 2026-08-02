@@ -51,7 +51,7 @@ Phases 0-1 need no third-party packages at all: Python 3.11+ and its bundled `sq
 | `web/src/components/` | `DictionaryCard`, `SettingsSheet` |
 | `corpus/sources.md` | Provenance, formats, licensing status |
 
-Current corpus: **15,644 entries** — al-Ṣiḥāḥ 5,651, Lisān al-ʿArab 9,993.
+Current corpus: **15,298 entries** — al-Ṣiḥāḥ 5,651, Lisān al-ʿArab 9,647.
 
 ## Design decisions worth knowing
 
@@ -94,10 +94,14 @@ as three single-letter tokens under `remove_diacritics` 0, 1 and 2 alike. Hence
 `entries.body` (original, for display) and `entries_fts.body_norm` (normalized, for
 matching) are separate.
 
-**Normalization is a cross-language contract.** The Expo app searches offline in
-TypeScript and must agree byte-for-byte with the Python build pipeline, or online and
-offline search silently disagree. `tests/fixtures/normalize_vectors.json` is the
-contract; both suites must pass it. ASCII-only case folding is deliberate — Python's
+**The mobile app is an API client, not an offline database.** No SQLite pack ships to
+the phone. That closes a large amount of would-be work — no per-dictionary packs, no
+download manager, no on-device FTS — and it means the corpus-derived analyzer's job is
+to be a *server-side* fallback when CAMeL is unavailable rather than the sole analyzer.
+
+**Normalization is still a cross-language contract**, because the client normalizes
+query text before display and comparison. `tests/fixtures/normalize_vectors.json` is
+the contract and both suites pass it. ASCII-only case folding is deliberate — Python's
 `casefold()` and JS's `toLowerCase()` diverge on `ß` and Turkish i.
 
 **`indexes.print_pg_to_pg` is not used.** It is a lossy first-occurrence map: turath
@@ -108,44 +112,49 @@ instead, allowing duplicate `(vol, printed_page)` pairs.
 **Citations anchor on the logical page** (1-based `pages[]` index), which is stable.
 The printed `page` is nullable in the source.
 
+## Corpus quality
+
+**Citations are verified.** Five roots per dictionary (كتب، ضرب، صبر، علم، حمد) were
+checked against page images of the printed editions — لسان العرب، دار صادر – بيروت،
+١٥ ج and الصحاح، تحقيق أحمد عبد الغفور عطار، دار العلم للملايين، الطبعة الرابعة، ٦ ج.
+**All ten matched on both volume and page.** Folios were read visually off the images,
+so no page offset was assumed.
+
+A `page` is where an entry *begins*, not a range; entries routinely start mid-column and
+run over several pages. One known ambiguity: al-Ṣiḥāḥ vol 1 pp. 3–19 exist both in the
+editor's separately-paginated introduction and in the body. No entry falls there.
+
 ## Known gaps
 
-- Lisān now yields 9,484 unique roots against a commonly cited ~9,273 for the Dar Sadir
-  edition. Being *over* suggests some remaining false positives, or normalization
-  splitting what the count treats as one root. Not yet reconciled in either direction.
-- 1,637 Lisān entries (16%) violate a باب/فصل radical invariant, but most of that is a
-  source defect, not a parse defect: book 1687's headings index has **no level-1 entry
-  for ث or ح**, so ~450 entries inherit the previous letter's section and cannot satisfy
-  a constraint derived from it. Recorded as warnings; filtering on them would discard
-  real content.
-- A handful of prose tokens (`وتقول`, `يريد`, `طاووس`) satisfy the structural test by
-  coincidence and are suppressed by an explicit stopword list rather than by structure.
-  That list is spelling-based and will need re-auditing as dictionaries are added.
-- ~20 al-Ṣiḥāḥ entries have a printed root that contradicts their own article
-  (`[برق]` heading an article about يرقان). This is upstream corruption, currently
-  passed through unflagged.
-- `lughat.sqlite` is 119 MB because the FTS table stores its own copy of the normalized
-  text. A contentless index would save roughly 37 MB and is likely right for mobile
-  packs — but that should follow a real measurement, not an estimate.
-- vol/page attribution has **never been verified against an external source**; no
-  reachable digitisation shares this edition's pagination. Internal consistency passes.
-- Redistribution licensing is unresolved. See `corpus/sources.md`.
-- The Phase 3 audit's **React-correctness auditor crashed mid-run**, so component state
-  is the one area that was never independently reviewed. Two state bugs were found by
-  other auditors and fixed; there may be more.
-- `aria-modal` dialogs use a JS focus trap rather than `inert` on the shell. Works, but
-  `inert` would be the stronger guarantee.
-- Root resolution is **73% top-1** on a hard hand-built set, with the correct root
-  present in the candidate list 36/37 times. The residual misses are one class:
-  normalization folds أ/إ/آ → ا, so hamzated roots like نأم collapse onto نام and
-  outrank the hollow نوم for `نائم`. Fixing it means unfolding hamza, which contradicts
-  the spec's matching rules — left as a deliberate tradeoff.
-- The corpus analyzer (offline path) measured 56.8% recall@1 before the shape rules
-  were added; it has not been re-measured since. The old headword-based benchmark is
-  vacuous — `normalize_root(headword) == root` for all 15,644 entries, so it scores
-  100% while testing nothing. A held-out inflected-form harness is still owed.
-- ~348 Lisān entries are ingest junk filed under narrative roots (100 under `قال`
-  alone). They dilute root-mode results and should be purged at the parser.
+- Lisān yields **9,445 unique roots** against a commonly cited ~9,273. The junk filter
+  removed 322 entries and every narrative marker is now at 0–1, so the residue is
+  smaller and better understood, but the count is still ~2% over and unreconciled.
+- **1,171 Lisān entries (12%) violate a باب/فصل radical invariant.** Down from 1,637.
+  The remainder is mostly a source defect: Lisān omits `فصل` headings inside several
+  `باب` sections, so entries inherit the previous one. Synthesising those the way the
+  missing `باب` sections were synthesised was tried and **reverted** — it opened bogus
+  sections and admitted more junk than it fixed (see the note in `lisan.py`).
+- **al-Ṣiḥāḥ root corrections are a hand-verified table of 7**, not an algorithm. Three
+  automatic detectors were built and discarded; each rewrote correct roots (`كتب → كتت`,
+  `بعث → بغث`). Other corrupt roots the audit named but did not verify are still
+  uncorrected.
+- Root resolution is **73% top-1** with the correct root in the candidate list 36/37.
+  The residual misses are one class: folding أ/إ/آ → ا makes `نأم` outrank hollow `نوم`
+  for `نائم`. Deliberate — unfolding hamza contradicts the spec's matching rules.
+- The corpus analyzer's **56.8% recall@1 is stale** (measured before the shape rules)
+  and the old benchmark is vacuous: `normalize_root(headword) == root` holds for every
+  entry, so it scores 100% while testing nothing. A held-out harness is owed.
+- turath's own transcription is imperfect — al-Ṣiḥāḥ's حمد entry reads التمحيد for
+  التحميد. Upstream, not ours, and not systematically surveyed.
+- React component state was never independently audited (the auditor crashed); a
+  re-run is in progress.
+- `aria-modal` dialogs use a JS focus trap rather than `inert` on the shell.
+
+## Closed, deliberately
+
+- **Mobile offline database** — not built. The Expo app calls the API, so there is no
+  pack to ship, size, or keep in sync. This also retires the contentless-FTS question.
+- **Redistribution licensing** — personal use only, nothing is shipped to a store.
 
 ## API
 
