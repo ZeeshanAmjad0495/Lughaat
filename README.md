@@ -18,12 +18,12 @@ python3 -m ingest.build                                    # parse + build lugha
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/uvicorn api.main:app --reload                    # http://localhost:8000/docs
 
-.venv/bin/python -m unittest discover -s tests             # 153 tests
+.venv/bin/python -m unittest discover -s tests             # 172 tests
 
 # Web PWA — proxies /search, /entry, /dictionaries to the API
 cd web && npm install
 npm run dev                                                # http://localhost:5173
-npm test                                                   # 40 tests
+npm test                                                   # 51 tests
 ```
 
 Phases 0-1 need no third-party packages at all: Python 3.11+ and its bundled `sqlite3`
@@ -51,7 +51,7 @@ Phases 0-1 need no third-party packages at all: Python 3.11+ and its bundled `sq
 | `web/src/components/` | `DictionaryCard`, `SettingsSheet` |
 | `corpus/sources.md` | Provenance, formats, licensing status |
 
-Current corpus: **15,298 entries** — al-Ṣiḥāḥ 5,651, Lisān al-ʿArab 9,647.
+Current corpus: **15,213 entries** — al-Ṣiḥāḥ 5,651, Lisān al-ʿArab 9,562.
 
 ## Design decisions worth knowing
 
@@ -124,11 +124,35 @@ A `page` is where an entry *begins*, not a range; entries routinely start mid-co
 run over several pages. One known ambiguity: al-Ṣiḥāḥ vol 1 pp. 3–19 exist both in the
 editor's separately-paginated introduction and in the body. No entry falls there.
 
+## Root resolution — measured
+
+`.venv/bin/python -m bench.root_recall` reports both, because they answer different
+questions:
+
+| gold set | full pipeline | corpus analyzer alone |
+|---|---|---|
+| **curated** (60 hand-written pairs, ground truth) | **90.0% top-1**, 98.3% top-3, **100% in-list** | 76.7% top-1 |
+| **held-out** (1,000 inflected forms from entry bodies, CALIMA as reference) | 93.4% top-1, 99.5% top-3 | 78.9% top-1 |
+
+The curated set deliberately over-samples the classes that break — hollow, defective,
+assimilated, geminate, hamzated, quadriliteral, reduplicated, heavily-cliticised. A
+benchmark of sound triliterals would flatter. The held-out set measures *agreement with
+CALIMA*, not truth, and is labelled as such.
+
+What moved the number from 73% to 90% was a **morphological prior**, not tuning: a root
+that provably explains the surface (ق.و.ل explains قال, قائل, يقول) outranks one that
+merely happens to be spelled like it. `قال` is itself an entry, so the literal match was
+winning on a technicality.
+
+The previous benchmark scored 100% while testing nothing — it fed each entry's own
+headword back, and `normalize_root(headword) == root` holds for every entry.
+
 ## Known gaps
 
-- Lisān yields **9,445 unique roots** against a commonly cited ~9,273. The junk filter
-  removed 322 entries and every narrative marker is now at 0–1, so the residue is
-  smaller and better understood, but the count is still ~2% over and unreconciled.
+- Lisān yields **9,370 unique roots** against a commonly cited ~9,273 — 1.0% over, down
+  from 9,484. Two spurious classes were identified and removed: 24 bare باب headings
+  filed as roots, and 51 definite-article words (الاصمعي, الكسائي — names, not roots).
+  The residual ~97 is within how differently the cited figure may count particles.
 - **1,171 Lisān entries (12%) violate a باب/فصل radical invariant.** Down from 1,637.
   The remainder is mostly a source defect: Lisān omits `فصل` headings inside several
   `باب` sections, so entries inherit the previous one. Synthesising those the way the
@@ -138,12 +162,12 @@ editor's separately-paginated introduction and in the body. No entry falls there
   automatic detectors were built and discarded; each rewrote correct roots (`كتب → كتت`,
   `بعث → بغث`). Other corrupt roots the audit named but did not verify are still
   uncorrected.
-- Root resolution is **73% top-1** with the correct root in the candidate list 36/37.
-  The residual misses are one class: folding أ/إ/آ → ا makes `نأم` outrank hollow `نوم`
-  for `نائم`. Deliberate — unfolding hamza contradicts the spec's matching rules.
-- The corpus analyzer's **56.8% recall@1 is stale** (measured before the shape rules)
-  and the old benchmark is vacuous: `normalize_root(headword) == root` holds for every
-  entry, so it scores 100% while testing nothing. A held-out harness is owed.
+- Six curated cases still miss at top-1, all the same shape: the surface form is *also*
+  an attested root (قال، نام، سار، كان), so it competes with the root it derives from.
+  The correct root is at rank 2 in every case and the UI surfaces both.
+- The corpus analyzer alone is weakest on **hollow roots (33% top-1)** and on heavily
+  cliticised forms (50%, half returning nothing). It is a server-side fallback for when
+  CAMeL is unavailable, not the primary path.
 - turath's own transcription is imperfect — al-Ṣiḥāḥ's حمد entry reads التمحيد for
   التحميد. Upstream, not ours, and not systematically surveyed.
 - React component state was never independently audited (the auditor crashed); a

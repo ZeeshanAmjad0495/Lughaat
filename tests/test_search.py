@@ -151,10 +151,19 @@ class TestEdgeCases(SearchTestCase):
             if c.masked:
                 self.assertLess(c.score, 1.0, "masked roots must not outrank clean ones")
 
-    def test_unattested_candidates_are_marked(self) -> None:
-        for c in self.find("قرأ").roots:
-            if not c.attested:
-                self.assertLess(c.score, 0.5)
+    def test_unattested_candidates_never_outrank_attested_ones(self) -> None:
+        """An unattested root cannot return entries, so it must not lead.
+
+        Asserted as an ordering rather than an absolute score: a morphologically
+        well-supported candidate legitimately scores above 0.5 now, so the old
+        threshold was measuring the constant rather than the property.
+        """
+        for q in ("قرأ", "باع", "قال", "نائم"):
+            with self.subTest(q):
+                roots = self.find(q).roots
+                if not roots or not any(c.attested for c in roots):
+                    continue
+                self.assertTrue(roots[0].attested, f"{q} led with an unattested root")
 
 
 class TestEntryAndDictionaries(SearchTestCase):

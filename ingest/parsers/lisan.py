@@ -166,6 +166,24 @@ def _names_itself(root: str, body: str) -> bool:
     return root in normalize_root(strip_tashkeel(body[:OPENING_CHARS]))
 
 
+def _is_plausible_root(root: str) -> bool:
+    """Reject shapes no Arabic root takes.
+
+    Two classes leaked in and inflated the root count:
+
+    * **Single letters** — the باب headings themselves (ب، ت، ث …). The one exception
+      is ا, which really is an entry in the final الألف اللينة chapter of particles.
+    * **The definite article plus a word** — الاصمعي, الكسائي, المغيره are names, not
+      roots. Short ال-initial roots are genuine (ألب, ألف), so the cut is on length:
+      a root beginning with ال and five letters or more is an article plus a noun.
+    """
+    if len(root) == 1:
+        return root == "ا"
+    if root.startswith("ال") and len(root) >= 5:
+        return False
+    return True
+
+
 #: The alphabetical order Lisan files its باب sections in, by last radical. Used to
 #: detect letters the source's index omits entirely.
 BAB_ORDER = "ابتثجحخدذرزسشصضطظعغفقكلمنهوي"
@@ -267,6 +285,9 @@ def parse(book: dict[str, Any]) -> tuple[list[Entry], ParseReport]:
             continue
 
         root = normalize_root(bare)
+        if not _is_plausible_root(root):
+            report.dropped_prose += 1
+            continue
         crumb = crumbs.at(m.start())
         fasl = _fasl_radical(crumb)
         fits_fasl = bool(fasl and root.startswith(fasl))

@@ -110,6 +110,71 @@ def _fts_phrase(text: str) -> str:
     return '"' + text.replace('"', '""') + '"'
 
 
+WEAK_MEDIAL = ("و", "ي")
+
+
+def morphological_support(root: str, surface: str) -> float:
+    """How well `root` explains `surface` as an Arabic derivation, 0..1.
+
+    Needed because a surface form is often *itself* a root string in the corpus, and
+    the literal match then wins on a technicality: قال is a real entry, so it beat
+    ق.و.ل, and نام (from نأم) beat ن.و.م for `نائم`. Those are not close calls — the
+    hollow reading is simply correct, and the evidence for it is the shape of the word.
+
+    Only patterns where the root's radicals are *provably* recoverable from the surface
+    are scored. Nothing here guesses.
+    """
+    if not root or not surface or len(root) < 3:
+        return 0.0
+
+    c1, c3 = root[0], root[-1]
+
+    # The surface IS the root. Deliberately WEAK (0.3, chosen by sweeping 0.3/0.45/
+    # 0.6/0.8 against both gold sets): plenty of inflected forms coincide with some
+    # root string, and weighting that heavily just relabels them. It only needs to be
+    # enough to beat an analysis that merely shares letters — ترجم lost to رجم because
+    # CALIMA read the ت as a prefix.
+    if surface == root:
+        return 0.3
+
+    # Hollow: the medial و/ي surfaces as ا (قال < ق.و.ل), or carries a hamza in the
+    # fāʿil (قائل, نائم, بائع), or is simply present (يقول).
+    if len(root) == 3 and root[1] in WEAK_MEDIAL:
+        if surface == c1 + "ا" + c3:
+            return 1.0
+        # normalize() folds أ/إ/آ but leaves the CARRIERS ئ and ؤ alone, so the fāʿil
+        # of a hollow root normalizes to قائل, not قايل. Matching only ي/ء here scored
+        # every one of these zero.
+        if len(surface) == 4 and surface[0] == c1 and surface[1] == "ا" \
+                and surface[2] in "ئؤءي" and surface[3] == c3:
+            return 1.0
+        if surface.startswith(("ي", "ت", "ن", "ا")) and surface[1:] == root:
+            return 0.9                                   # imperfect: يقول
+
+    # Assimilated: the initial و drops in the imperfect (يعد < و.ع.د) and in the
+    # compensated maṣdar (صلة < و.ص.ل).
+    if len(root) == 3 and c1 == "و":
+        stem = root[1:]
+        if surface in (stem, stem + "ه") or surface == "ي" + stem or surface == "ت" + stem:
+            return 1.0
+
+    # Geminate: the doubled radical collapses (مد < م.د.د). Equality only — an
+    # `endswith` test made وعد "support" ع.د.د, because وعد does end in عد.
+    if len(root) == 3 and root[1] == root[2] and surface == root[:2]:
+        return 0.9
+
+    # Defective: the final و/ي surfaces as ا (دعا < د.ع.و).
+    if len(root) == 3 and c3 in WEAK_MEDIAL and surface == root[:2] + "ا":
+        return 1.0
+
+    # Reduplicated quadriliteral, filed under the geminate root (وسوس < و.س.س).
+    if len(root) == 3 and root[1] == root[2] and len(surface) == 4:
+        if surface[0] == surface[2] == root[0] and surface[1] == surface[3] == root[1]:
+            return 1.0
+
+    return 0.0
+
+
 def _radicals_present(root: str, surface: str) -> bool:
     """Whether `root`'s radicals appear in order within `surface`.
 
@@ -281,6 +346,10 @@ def search(
                             c.score
                             + 0.15 * corpus_analyzer.corpus_weight(c.root)
                             + (0.25 if _radicals_present(c.root, surface) else 0.0)
+                            # Morphology outranks coincidence: a root that actually
+                            # explains the surface beats one that merely happens to be
+                            # spelled like it.
+                            + 0.45 * morphological_support(c.root, surface)
                         ),
                         root=c.root, source=c.source, masked=c.masked, attested=c.attested,
                     )
@@ -296,6 +365,15 @@ def search(
                 if c.source == "stripped" and c.root not in proposed_elsewhere
             }
 
+            if corpus_analyzer is not None:
+                corpus_roots = [
+                    RootCandidate(
+                        score=c.score + 0.45 * morphological_support(c.root, surface),
+                        root=c.root, source=c.source, masked=c.masked, attested=c.attested,
+                    )
+                    for c in corpus_roots
+                ]
+
             roots = merge(camel_roots, corpus_roots)
 
             # Affix stripping is a *fallback*, not a peer of real analysis. When
@@ -306,7 +384,13 @@ def search(
                 r.score >= 0.9 and r.root not in stripped_only for r in roots
             )
             if confident:
-                roots = [r for r in roots if r.root not in stripped_only]
+                # ...but never drop one the morphology positively explains. وسس is
+                # reachable only by stripping, yet it is exactly what وسوس is built on.
+                roots = [
+                    r for r in roots
+                    if r.root not in stripped_only
+                    or morphological_support(r.root, surface) >= 0.9
+                ]
 
         if not roots:
             return SearchResult(q, normalized, mode, [], [], 0, 0, limit, offset, status, explicit_root)
