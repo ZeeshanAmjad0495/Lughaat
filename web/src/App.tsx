@@ -4,6 +4,7 @@ import {
   getDictionaries,
   search,
   type Dictionary,
+  type Lang,
   type Mode,
   type SearchResponse,
 } from "./lib/api";
@@ -149,7 +150,8 @@ export default function App() {
     [settings.dicts],
   );
 
-  const run = useCallback(async (q: string, mode: Mode, dicts?: string[]) => {
+  const run = useCallback(async (q: string, mode: Mode, dicts: string[] | undefined,
+                                 prefetch: Lang) => {
     inFlight.current?.abort();
     const ac = new AbortController();
     inFlight.current = ac;
@@ -157,7 +159,9 @@ export default function App() {
     setError(null);
     setRestored(false);
     try {
-      const data = await search({ q, mode, dicts, limit: 50 }, ac.signal);
+      // `prefetch` has the server begin translating the top hits immediately, so
+      // pressing Translate usually meets a warm cache rather than a cold generation.
+      const data = await search({ q, mode, dicts, limit: 50, prefetch }, ac.signal);
       // The try block had no abort check at all, so a cancelled request still wrote
       // its results, scrolled the page and re-persisted the key.
       if (ac.signal.aborted) return;
@@ -206,10 +210,10 @@ export default function App() {
     if (lastRan.current === q && !retryTick) return;
     const t = setTimeout(() => {
       lastRan.current = q;
-      run(q, settings.mode, active);
+      run(q, settings.mode, active, settings.lang);
     }, 220);
     return () => clearTimeout(t);
-  }, [query, pinnedRoot, settings.mode, active, run, retryTick]);
+  }, [query, pinnedRoot, settings.mode, settings.lang, active, run, retryTick]);
 
   const onQueryChange = (v: string) => {
     setPinnedRoot(null);

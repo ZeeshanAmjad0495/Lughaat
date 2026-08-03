@@ -100,7 +100,8 @@ async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
 }
 
 export function search(
-  params: { q: string; mode?: Mode; dicts?: string[]; limit?: number; offset?: number },
+  params: { q: string; mode?: Mode; dicts?: string[]; limit?: number; offset?: number;
+            prefetch?: Lang },
   signal?: AbortSignal,
 ): Promise<SearchResponse> {
   const qs = new URLSearchParams({ q: params.q });
@@ -108,6 +109,9 @@ export function search(
   if (params.dicts?.length) qs.set("dicts", params.dicts.join(","));
   if (params.limit) qs.set("limit", String(params.limit));
   if (params.offset) qs.set("offset", String(params.offset));
+  // Ask the server to start translating the top hits now rather than when the
+  // reader presses Translate, which is otherwise a cold wait every time.
+  if (params.prefetch) qs.set("prefetch", params.prefetch);
   return get<SearchResponse>(`/search?${qs}`, signal);
 }
 
@@ -123,7 +127,9 @@ export type TranslateEvent =
   | { type: "delta"; text: string }
   | { type: "warning"; message: string }
   | { type: "error"; message: string }
-  | { type: "done"; cached: boolean; chars: number; model?: string };
+  // `complete` is false when the provider stopped before the end of the entry.
+  // Rendering that as finished prose is how a truncated article looked authoritative.
+  | { type: "done"; cached: boolean; chars: number; complete?: boolean; model?: string };
 
 /**
  * Stream a translation, calling `onEvent` for each server-sent event.

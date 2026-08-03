@@ -19,6 +19,7 @@ import {
   getDictionaries,
   search,
   type Dictionary,
+  type Lang,
   type Mode,
   type RootCandidate,
   type SearchResponse,
@@ -150,14 +151,17 @@ export default function App() {
     [settings.dicts],
   );
 
-  const run = useCallback(async (q: string, mode: Mode, dicts?: string[]) => {
+  const run = useCallback(async (q: string, mode: Mode, dicts: string[] | undefined,
+                                 prefetch: Lang) => {
     inFlight.current?.abort();
     const ac = new AbortController();
     inFlight.current = ac;
     setLoading(true);
     setError(null);
     try {
-      const data = await search({ q, mode, dicts, limit: 50 }, ac.signal);
+      // `prefetch` starts the server translating the top hits immediately, so pressing
+      // Translate usually hits a warm cache instead of a cold minute-long generation.
+      const data = await search({ q, mode, dicts, limit: 50, prefetch }, ac.signal);
       if (ac.signal.aborted) return;
       setResult(data);
       if (!data.explicit_root && data.mode === "root") setRootChoices(data.roots ?? []);
@@ -195,12 +199,12 @@ export default function App() {
       setRootChoices([]);
       return;
     }
-    const t = setTimeout(() => run(q, settings.mode, active), 250);
+    const t = setTimeout(() => run(q, settings.mode, active, settings.lang), 250);
     return () => clearTimeout(t);
     // `settings.apiBase` is a real dependency: `run` reads the module-level base at call
     // time, so without it, correcting the address in Settings — which is precisely what
     // the error message tells the reader to do — never re-issues the search.
-  }, [query, pinnedRoot, settings.mode, active, run, loaded, settings.apiBase, retryTick]);
+  }, [query, pinnedRoot, settings.mode, settings.lang, active, run, loaded, settings.apiBase, retryTick]);
 
   // A font that fails to decode must not cost the reader the app: `loaded` never turns
   // true on that path, so gating on it alone was an unrecoverable spinner with no

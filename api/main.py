@@ -9,6 +9,7 @@ database.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -27,6 +28,7 @@ from lughat.analyzer.corpus import CorpusAnalyzer
 from lughat.search import get_entry, list_dictionaries, search
 from lughat.translate import (
     SYSTEM_PROMPTS,
+    Completion,
     DeepSeekTranslator,
     TranslationError,
     join_stream,
@@ -91,7 +93,25 @@ def _connect_rw(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 5000")
+    _migrate_translations(conn)
     return conn
+
+
+def _migrate_translations(conn: sqlite3.Connection) -> None:
+    """Add `translations.complete` to a corpus built before it existed.
+
+    Rows already present are marked complete: they were written by a client that could
+    not tell a truncated translation from a finished one, so the flag is a promise
+    about future writes, not a retroactive claim about old ones. `--recheck` in the
+    backfill tool is how a suspect row gets re-examined.
+    """
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(translations)")}
+    if "complete" in cols:
+        return
+    conn.execute(
+        "ALTER TABLE translations ADD COLUMN complete INTEGER NOT NULL DEFAULT 1"
+    )
+    conn.commit()
 
 
 @asynccontextmanager
@@ -115,6 +135,9 @@ async def lifespan(app: FastAPI):
     cfg = load_config()
     state["translator"] = DeepSeekTranslator(cfg)
     state["translator_configured"] = cfg.configured
+    # Captured here so the sync `/search` handler, which runs in the threadpool, can
+    # hand prefetch work back to the loop.
+    state["loop"] = asyncio.get_running_loop()
     yield
     state["conn_rw"].close()
     conn.close()
@@ -179,6 +202,8 @@ def search_endpoint(
     mode: Literal["root", "headword", "fulltext"] = "root",
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0, le=100_000),
+    prefetch: Literal["en", "ur", "none"] = Query(
+        "none", description="start translating the top hits into this language now"),
     conn: sqlite3.Connection = Depends(db),
 ) -> dict:
     slugs = [s.strip() for s in dicts.split(",") if s.strip()] if dicts else None
@@ -191,7 +216,10 @@ def search_endpoint(
         conn, state.get("camel"), state.get("corpus"),
         q, dicts=slugs, mode=mode, limit=limit, offset=offset,
     )
-    return result.as_dict()
+    payload = result.as_dict()
+    if prefetch != "none":
+        payload["prefetching"] = schedule_prefetch(payload, prefetch)
+    return payload
 
 
 @app.get("/entry/{entry_id}")
@@ -213,14 +241,127 @@ def entry(
 
 
 def _cached_translation(conn: sqlite3.Connection, entry_id: int, lang: str) -> sqlite3.Row | None:
+    """Only a COMPLETE translation counts as cached.
+
+    A partial row is kept so the reader can still see what was rendered, but it must
+    not short-circuit generation — otherwise one interrupted run permanently pins the
+    entry to a truncated translation, since a cached row is never regenerated.
+    """
     return conn.execute(
-        "SELECT text, model, created_at FROM translations WHERE entry_id = ? AND lang = ?",
+        "SELECT text, model, created_at FROM translations"
+        " WHERE entry_id = ? AND lang = ? AND complete = 1",
         (entry_id, lang),
     ).fetchone()
 
 
 def _sse(event: dict) -> str:
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+
+# ---------------------------------------------------------------- prefetch ----
+#
+# Translating on demand means the reader waits out the whole generation after deciding
+# they want it. Starting the work when the search lands hides most of that latency.
+#
+# Every bound here exists because this spends money on a paid API without anyone
+# pressing a button, so it must never be able to run away:
+#   * only entries with no COMPLETE cached translation are queued;
+#   * an (entry, lang) already being worked on is never queued twice;
+#   * at most PREFETCH_PER_SEARCH entries per search, taken in the order the ranking
+#     produced, so it warms what the reader is most likely to open;
+#   * entries past PREFETCH_MAX_CHARS are skipped — the giant articles are exactly the
+#     expensive ones and the least likely to be read end to end;
+#   * PREFETCH_CONCURRENCY caps simultaneous provider calls;
+#   * the whole thing is off unless LUGHAT_PREFETCH is set.
+
+PREFETCH_PER_SEARCH = int(os.environ.get("LUGHAT_PREFETCH_PER_SEARCH", "3"))
+PREFETCH_CONCURRENCY = int(os.environ.get("LUGHAT_PREFETCH_CONCURRENCY", "2"))
+PREFETCH_MAX_CHARS = int(os.environ.get("LUGHAT_PREFETCH_MAX_CHARS", "12000"))
+PREFETCH_ENABLED = os.environ.get("LUGHAT_PREFETCH", "").lower() in {"1", "true", "yes"}
+
+
+def _prefetch_state() -> tuple[set, asyncio.Semaphore, set]:
+    if "prefetch_inflight" not in state:
+        state["prefetch_inflight"] = set()
+        state["prefetch_sem"] = asyncio.Semaphore(PREFETCH_CONCURRENCY)
+        # Strong references: asyncio only holds a weak one, so a task nobody keeps can
+        # be garbage-collected mid-flight and the translation silently never happens.
+        state["prefetch_tasks"] = set()
+    return state["prefetch_inflight"], state["prefetch_sem"], state["prefetch_tasks"]
+
+
+async def _prefetch_one(entry_id: int, lang: str) -> None:
+    inflight, sem, _ = _prefetch_state()
+    key = (entry_id, lang)
+    try:
+        async with sem:
+            conn: sqlite3.Connection = state["conn"]
+            # Re-checked inside the semaphore: the reader may have translated this
+            # themselves while the task sat in the queue.
+            if _cached_translation(conn, entry_id, lang) is not None:
+                return
+            row = get_entry(conn, entry_id)
+            if row is None:
+                return
+            translator: DeepSeekTranslator = state["translator"]
+            pieces: list[str] = []
+            complete = False
+            async for event in translator.stream(row["body"], lang):
+                if isinstance(event, Completion):
+                    complete = event.complete
+                    continue
+                pieces.append(event.text)
+            text = join_stream(pieces)
+            if not text:
+                return
+            with state["write_lock"]:
+                state["conn_rw"].execute(
+                    """INSERT OR REPLACE INTO translations
+                           (entry_id, lang, model, text, complete)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (entry_id, lang, translator.model, text, int(complete)),
+                )
+                state["conn_rw"].commit()
+    except (TranslationError, sqlite3.Error, asyncio.CancelledError):
+        # A speculative translation that fails costs the reader nothing: the on-demand
+        # path will try again and report properly. Never surface it as a request error.
+        pass
+    finally:
+        inflight.discard(key)
+
+
+def schedule_prefetch(result: dict, lang: str) -> int:
+    """Queue background translations for the top hits of a search. Returns how many."""
+    if not PREFETCH_ENABLED or not state.get("translator_configured"):
+        return 0
+    if lang not in SYSTEM_PROMPTS:
+        return 0
+    # `/search` is a sync endpoint — FastAPI runs it in the threadpool because the
+    # CAMeL analysis is CPU-bound and would otherwise stall the event loop — so there
+    # is no running loop here to create a task on. The loop captured at startup is.
+    loop: asyncio.AbstractEventLoop | None = state.get("loop")
+    if loop is None:
+        return 0
+    inflight, _, tasks = _prefetch_state()
+    conn: sqlite3.Connection = state["conn"]
+
+    queued = 0
+    for group in result.get("groups", []):
+        for entry in group.get("entries", []):
+            if queued >= PREFETCH_PER_SEARCH:
+                return queued
+            entry_id = entry.get("id")
+            if entry_id is None or entry.get("body_chars", 0) > PREFETCH_MAX_CHARS:
+                continue
+            key = (entry_id, lang)
+            if key in inflight or _cached_translation(conn, entry_id, lang) is not None:
+                continue
+            inflight.add(key)
+            fut = asyncio.run_coroutine_threadsafe(_prefetch_one(entry_id, lang), loop)
+            tasks.add(fut)
+            fut.add_done_callback(tasks.discard)
+            queued += 1
+    return queued
 
 
 @app.post("/entry/{entry_id}/translate")
@@ -253,16 +394,21 @@ async def translate_entry(
                 "type": "cached", "lang": lang, "text": cached["text"],
                 "model": cached["model"], "created_at": cached["created_at"],
             })
-            yield _sse({"type": "done", "cached": True, "chars": len(cached["text"])})
+            yield _sse({"type": "done", "cached": True, "complete": True,
+                        "chars": len(cached["text"])})
             return
 
         pieces: list[str] = []
+        complete, detail = False, "the stream ended before the provider finished"
         try:
             yield _sse({"type": "start", "lang": lang, "model": translator.model,
                         "source_chars": len(body)})
-            async for piece in translator.stream(body, lang):
-                pieces.append(piece)
-                yield _sse({"type": "delta", "text": piece})
+            async for event in translator.stream(body, lang):
+                if isinstance(event, Completion):
+                    complete, detail = event.complete, event.detail
+                    continue
+                pieces.append(event.text)
+                yield _sse({"type": "delta", "text": event.text})
         except TranslationError as exc:
             # Deliberately not cached: a failed generation must not poison the entry.
             yield _sse({"type": "error", "message": str(exc)})
@@ -272,13 +418,19 @@ async def translate_entry(
         if not text:
             yield _sse({"type": "error", "message": "the provider returned nothing"})
             return
+        if not complete:
+            # Kept, not discarded — partial prose is still worth reading — but stored
+            # and reported as partial so it is never mistaken for the whole entry and
+            # can be regenerated later.
+            yield _sse({"type": "warning", "message": f"partial translation: {detail}"})
 
         try:
             with state["write_lock"]:
                 state["conn_rw"].execute(
-                    """INSERT OR REPLACE INTO translations (entry_id, lang, model, text)
-                       VALUES (?, ?, ?, ?)""",
-                    (entry_id, lang, translator.model, text),
+                    """INSERT OR REPLACE INTO translations
+                           (entry_id, lang, model, text, complete)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (entry_id, lang, translator.model, text, int(complete)),
                 )
                 state["conn_rw"].commit()
         except sqlite3.Error as exc:
@@ -287,7 +439,7 @@ async def translate_entry(
             yield _sse({"type": "warning", "message": f"could not cache: {exc}"})
 
         yield _sse({"type": "done", "cached": False, "chars": len(text),
-                    "model": translator.model})
+                    "complete": complete, "model": translator.model})
 
     return StreamingResponse(
         events(),

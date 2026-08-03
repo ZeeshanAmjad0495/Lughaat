@@ -165,6 +165,13 @@ function Entry({
               setTranslating(false); // terminal — the server stops after emitting it
               break;
             case "done":
+              // A translation that stopped short is still worth reading, but it must
+              // not look like the finished article — the entry continues past it.
+              if (e.complete === false) {
+                setTranslationWarning(
+                  "الترجمة ناقصة — لم تكتمل المادة · partial: the entry continues beyond this",
+                );
+              }
               setTranslating(false);
               break;
           }

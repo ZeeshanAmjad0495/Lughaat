@@ -78,11 +78,16 @@ CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
     tokenize = 'unicode61'
 );
 
+-- `complete` distinguishes a translation that rendered the whole entry from one that
+-- stopped early. Without it, a truncated article was stored under a primary key that
+-- is never regenerated, so a single interrupted run made the entry permanently wrong
+-- with nothing to detect it by.
 CREATE TABLE IF NOT EXISTS translations (
     entry_id   INTEGER NOT NULL REFERENCES entries(id),
     lang       TEXT NOT NULL CHECK (lang IN ('en', 'ur')),
     model      TEXT NOT NULL,
     text       TEXT NOT NULL,
+    complete   INTEGER NOT NULL DEFAULT 1 CHECK (complete IN (0, 1)),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     PRIMARY KEY (entry_id, lang)
 ) WITHOUT ROWID;

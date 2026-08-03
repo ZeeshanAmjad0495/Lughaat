@@ -129,6 +129,13 @@ function Entry({ entry, lang }: { entry: EntryHit; lang: Lang }) {
             setTranslationError(e.message);
             break;
           case "done":
+            // A translation that stopped short is still worth reading, but it must not
+            // look like the finished article — the entry continues past where it ends.
+            if (e.complete === false) {
+              setTranslationError(
+                "الترجمة ناقصة — المادة تمتد إلى ما بعد هذا · partial translation",
+              );
+            }
             setTranslating(false);
             break;
         }

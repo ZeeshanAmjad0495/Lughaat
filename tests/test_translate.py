@@ -7,6 +7,7 @@ bills a real API on every run is a test suite people stop running.
 from __future__ import annotations
 
 import json
+import unittest.mock
 import sqlite3
 import sys
 import unittest
@@ -17,8 +18,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from lughat.translate import (  # noqa: E402
+    MAX_CONTINUATIONS,
     MAX_WORDS_PER_CHUNK,
     SYSTEM_PROMPTS,
+    Completion,
+    Delta,
     DeepSeekTranslator,
     ProviderConfig,
     TranslationError,
@@ -89,14 +93,26 @@ class TestPrompts(unittest.TestCase):
 class TestSSEParsing(unittest.TestCase):
     def test_content_delta(self) -> None:
         line = 'data: {"choices":[{"delta":{"content":"مرحبا"}}]}'
-        self.assertEqual(_parse_sse_line(line), "مرحبا")
+        self.assertEqual(_parse_sse_line(line), ("مرحبا", None))
 
     def test_terminators_and_noise_are_ignored(self) -> None:
         for line in ["data: [DONE]", "", ": keep-alive", "garbage",
                      "data: {not json}", 'data: {"choices":[]}',
                      'data: {"choices":[{"delta":{}}]}']:
             with self.subTest(line):
-                self.assertIsNone(_parse_sse_line(line))
+                self.assertEqual(_parse_sse_line(line), (None, None))
+
+    def test_finish_reason_is_reported(self) -> None:
+        """Discarding this is what let a truncated translation be cached as final."""
+        self.assertEqual(
+            _parse_sse_line('data: {"choices":[{"delta":{},"finish_reason":"length"}]}'),
+            (None, "length"),
+        )
+        self.assertEqual(
+            _parse_sse_line(
+                'data: {"choices":[{"delta":{"content":"x"},"finish_reason":"stop"}]}'),
+            ("x", "stop"),
+        )
 
     def test_join_trims_only_the_edges(self) -> None:
         self.assertEqual(join_stream(["  a", "b", "c  "]), "abc")
@@ -137,19 +153,156 @@ class TestConfig(unittest.TestCase):
             asyncio.run(go())
 
 
+class _FakeResponse:
+    def __init__(self, lines: list[str]) -> None:
+        self.status_code = 200
+        self._lines = lines
+
+    async def aiter_lines(self):
+        for line in self._lines:
+            yield line
+
+    async def aread(self) -> bytes:  # pragma: no cover - only on the error path
+        return b""
+
+
+class _FakeClient:
+    """Replays a scripted response per request and records what was sent."""
+
+    def __init__(self, scripts: list[list[str]]) -> None:
+        self.scripts = scripts
+        self.payloads: list[dict] = []
+
+    def stream(self, method, url, headers=None, json=None):  # noqa: A002, ANN001, ARG002
+        self.payloads.append(json)
+        script = self.scripts[min(len(self.payloads) - 1, len(self.scripts) - 1)]
+        client = self
+
+        class _Ctx:
+            async def __aenter__(self):  # noqa: ANN204
+                return _FakeResponse(script)
+
+            async def __aexit__(self, *exc):  # noqa: ANN002, ANN204
+                return False
+
+        del client
+        return _Ctx()
+
+    async def __aenter__(self):  # noqa: ANN204
+        return self
+
+    async def __aexit__(self, *exc):  # noqa: ANN002, ANN204
+        return False
+
+
+def _sse(content: str | None = None, finish: str | None = None) -> str:
+    delta = {"content": content} if content is not None else {}
+    return "data: " + json.dumps({"choices": [{"delta": delta, "finish_reason": finish}]})
+
+
+class TestTruncationIsDetectedAndResumed(unittest.IsolatedAsyncioTestCase):
+    """The reported defect: a translation that stopped partway and was cached as final.
+
+    `finish_reason` was discarded, so the provider running out of room mid-sentence was
+    indistinguishable from it finishing. These pin the two apart.
+    """
+
+    def _translator(self, scripts, client_box):
+        import httpx
+
+        from lughat import translate as mod
+
+        t = DeepSeekTranslator(ProviderConfig(api_key="k", model="m"))
+        fake = _FakeClient(scripts)
+        client_box.append(fake)
+        self.enterContext(
+            unittest.mock.patch.object(httpx, "AsyncClient", lambda **kw: fake)
+        )
+        del mod
+        return t
+
+    async def _collect(self, t):
+        text, done = [], None
+        async for ev in t.stream("نص عربي", "en"):
+            if isinstance(ev, Completion):
+                done = ev
+            else:
+                text.append(ev.text)
+        return "".join(text), done
+
+    async def test_natural_stop_is_complete(self) -> None:
+        box: list = []
+        t = self._translator([[_sse("Hello"), _sse(finish="stop")]], box)
+        text, done = await self._collect(t)
+        self.assertEqual(text, "Hello")
+        self.assertTrue(done.complete)
+        self.assertEqual(len(box[0].payloads), 1, "must not continue after `stop`")
+
+    async def test_length_triggers_a_continuation(self) -> None:
+        box: list = []
+        t = self._translator(
+            [[_sse("the sla"), _sse(finish="length")], [_sse("ve who"), _sse(finish="stop")]],
+            box,
+        )
+        text, done = await self._collect(t)
+        self.assertEqual(text, "the slave who", "resumed text must join seamlessly")
+        self.assertTrue(done.complete)
+        sent = box[0].payloads
+        self.assertEqual(len(sent), 2)
+        # The continuation must carry what was already written, or the model restarts.
+        self.assertEqual(sent[1]["messages"][2]["role"], "assistant")
+        self.assertEqual(sent[1]["messages"][2]["content"], "the sla")
+
+    async def test_persistent_truncation_is_reported_not_hidden(self) -> None:
+        box: list = []
+        t = self._translator([[_sse("more"), _sse(finish="length")]], box)
+        text, done = await self._collect(t)
+        self.assertFalse(done.complete, "must not claim a truncated entry is finished")
+        self.assertIn("incomplete", done.detail)
+        self.assertTrue(text)
+        self.assertEqual(len(box[0].payloads), MAX_CONTINUATIONS + 1,
+                         "continuations must be bounded")
+
+    async def test_truncated_with_no_text_does_not_loop(self) -> None:
+        box: list = []
+        t = self._translator([[_sse(finish="length")]], box)
+        _, done = await self._collect(t)
+        self.assertFalse(done.complete)
+        self.assertEqual(len(box[0].payloads), 1, "no progress means stop, not retry")
+
+    async def test_reasoning_is_disabled_and_output_is_bounded(self) -> None:
+        """90% of completion tokens were reasoning, which is what caused truncation."""
+        box: list = []
+        t = self._translator([[_sse("x"), _sse(finish="stop")]], box)
+        await self._collect(t)
+        payload = box[0].payloads[0]
+        self.assertEqual(payload["reasoning_effort"], "none")
+        self.assertIn("max_tokens", payload)
+
+
 class FakeTranslator:
     """Stands in for the provider. Counts calls so caching can be proven."""
 
     model = "fake-model"
+    complete = True
 
     def __init__(self, pieces: list[str] | None = None) -> None:
         self.pieces = pieces if pieces is not None else ["Hel", "lo ", "world"]
         self.calls = 0
 
-    async def stream(self, text: str, lang: str) -> AsyncIterator[str]:  # noqa: ARG002
+    async def stream(  # noqa: ARG002
+        self, text: str, lang: str
+    ) -> AsyncIterator[Delta | Completion]:
         self.calls += 1
         for p in self.pieces:
-            yield p
+            yield Delta(p)
+        yield Completion(complete=self.complete, detail="" if self.complete else "cut off")
+
+
+class TruncatedTranslator(FakeTranslator):
+    """Renders some text and then reports that it never finished."""
+
+    complete = False
 
 
 class FailingTranslator(FakeTranslator):
@@ -201,6 +354,44 @@ class TestEndpoint(unittest.TestCase):
             if line.startswith("data:")
         ]
 
+    def test_partial_translation_is_stored_as_partial_and_regenerated(self) -> None:
+        """The reported defect, end to end.
+
+        A run that stops early used to be written under the same never-regenerated key
+        as a finished one, so the entry was permanently pinned to a truncated
+        translation with nothing to detect it by.
+        """
+        self.main.state["translator"] = TruncatedTranslator()
+        events = self._events(
+            self.client.post(f"/entry/{self.entry_id}/translate?lang=en")
+        )
+        self.assertFalse(events[-1]["complete"])
+        self.assertTrue(any(e["type"] == "warning" and "partial" in e["message"]
+                            for e in events), "the reader must be told it is partial")
+
+        row = self.main.state["conn_rw"].execute(
+            "SELECT text, complete FROM translations WHERE entry_id = ? AND lang='en'",
+            (self.entry_id,),
+        ).fetchone()
+        self.assertTrue(row["text"], "partial prose is still worth keeping")
+        self.assertEqual(row["complete"], 0)
+
+        # A partial row must NOT satisfy the cache: the next attempt regenerates.
+        good = FakeTranslator()
+        self.main.state["translator"] = good
+        events = self._events(
+            self.client.post(f"/entry/{self.entry_id}/translate?lang=en")
+        )
+        self.assertEqual(good.calls, 1, "a partial row must not short-circuit")
+        self.assertTrue(events[-1]["complete"])
+        self.assertEqual(
+            self.main.state["conn_rw"].execute(
+                "SELECT complete FROM translations WHERE entry_id=? AND lang='en'",
+                (self.entry_id,),
+            ).fetchone()["complete"],
+            1,
+        )
+
     def test_streams_then_caches(self) -> None:
         fake = FakeTranslator()
         self.main.state["translator"] = fake
@@ -212,7 +403,7 @@ class TestEndpoint(unittest.TestCase):
         self.assertEqual(events[0]["type"], "start")
         self.assertEqual("".join(e["text"] for e in events if e["type"] == "delta"),
                          "Hello world")
-        self.assertEqual(events[-1], {"type": "done", "cached": False,
+        self.assertEqual(events[-1], {"type": "done", "cached": False, "complete": True,
                                       "chars": 11, "model": "fake-model"})
         self.assertEqual(fake.calls, 1)
 

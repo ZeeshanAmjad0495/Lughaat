@@ -32,6 +32,23 @@ DEFAULT_MODEL = "deepseek-chat"
 #: the constraint is translation quality over a long span, not tokens.
 MAX_WORDS_PER_CHUNK = 3000
 
+#: Explicit output ceiling. Left unset, the provider applies its own default and a long
+#: chunk is silently cut off at it.
+MAX_OUTPUT_TOKENS = 8192
+
+#: How many times one chunk may be resumed after stopping at the token ceiling.
+#: Bounded because a model that loops would otherwise bill indefinitely; four
+#: continuations is ~40k tokens of output for a single chunk, far past any real entry.
+MAX_CONTINUATIONS = 4
+
+#: deepseek-v4 models reason before answering. Measured on a 9,002-character entry:
+#: 37,626 of 41,911 completion tokens were reasoning, for ~4,300 tokens of actual
+#: translation. That is roughly a 10x cost multiplier, it is the whole of the 45-70s
+#: time-to-first-token, and — because reasoning is charged against the same completion
+#: budget — it is what pushed long entries into being truncated. Translation of a fixed
+#: source text is not a task that benefits from deliberation.
+REASONING_EFFORT = "none"
+
 #: Blank line, or a line that is only a poetry separator. Lisan sets hemistichs
 #: apart with `...` and al-Sihah with `*`, and a chunk must never split a verse from
 #: the prose introducing it.
@@ -40,6 +57,26 @@ PARAGRAPH_BREAK = re.compile(r"\n\s*\n")
 
 class TranslationError(RuntimeError):
     """Raised when the provider is unreachable, unconfigured, or refuses."""
+
+
+@dataclass(frozen=True)
+class Delta:
+    """One fragment of translated text, in order."""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class Completion:
+    """Terminal event: whether the entry was rendered in full.
+
+    Exists because "the stream ended" and "the translation finished" are different
+    facts, and conflating them is how a truncated article got cached as though it were
+    the whole entry. Exactly one of these is emitted, last.
+    """
+
+    complete: bool
+    detail: str = ""
 
 
 def load_env(path: Path | None = None) -> dict[str, str]:
@@ -189,16 +226,22 @@ def _user_prompt(chunk: str, part: int, total: int) -> str:
 class DeepSeekTranslator:
     """Streaming client for an OpenAI-compatible chat-completions endpoint."""
 
-    def __init__(self, config: ProviderConfig, *, timeout: float = 180.0) -> None:
+    def __init__(self, config: ProviderConfig, *, timeout: float | None = None) -> None:
         self.config = config
-        self._timeout = timeout
+        # A READ timeout, not a total one. The old flat 180s budget covered the whole
+        # request, so a long entry that was streaming perfectly well was killed partway
+        # through — the reader watched prose arrive and then stop. What actually
+        # signals a dead stream is a long gap between chunks, which is what this bounds.
+        self._timeout = timeout or httpx.Timeout(
+            connect=15.0, read=180.0, write=30.0, pool=15.0
+        )
 
     @property
     def model(self) -> str:
         return self.config.model
 
-    async def stream(self, text: str, lang: str) -> AsyncIterator[str]:
-        """Yield translated text fragments in order."""
+    async def stream(self, text: str, lang: str) -> AsyncIterator[Delta | Completion]:
+        """Yield `Delta`s in order, then exactly one `Completion`."""
         if lang not in SYSTEM_PROMPTS:
             raise TranslationError(f"unsupported language {lang!r}")
         if not self.config.configured:
@@ -208,68 +251,138 @@ class DeepSeekTranslator:
 
         chunks = chunk_text(text)
         if not chunks:
+            yield Completion(complete=True, detail="empty source")
             return
 
         async with httpx.AsyncClient(timeout=self._timeout) as client:
             for i, chunk in enumerate(chunks, start=1):
                 if i > 1:
-                    yield "\n\n"
-                async for piece in self._stream_one(client, chunk, lang, i, len(chunks)):
-                    yield piece
+                    yield Delta("\n\n")
+                async for event in self._stream_one(client, chunk, lang, i, len(chunks)):
+                    if isinstance(event, Completion):
+                        # One chunk failing to finish means the entry is incomplete;
+                        # carrying on to the next would leave a hole in the middle.
+                        if not event.complete:
+                            yield event
+                            return
+                        continue
+                    yield event
+        yield Completion(complete=True)
 
     async def _stream_one(
         self, client: httpx.AsyncClient, chunk: str, lang: str, part: int, total: int
-    ) -> AsyncIterator[str]:
-        payload = {
-            "model": self.config.model,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPTS[lang]},
-                {"role": "user", "content": _user_prompt(chunk, part, total)},
-            ],
-            "stream": True,
-            # Lexicography is not a creative task; near-deterministic output also makes
-            # a cached translation reproducible if it ever needs regenerating.
-            "temperature": 0.2,
-        }
-        try:
-            async with client.stream(
-                "POST",
-                f"{self.config.base_url.rstrip('/')}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {self.config.api_key}",
-                    "Content-Type": "application/json",
+    ) -> AsyncIterator[Delta | Completion]:
+        """Translate one chunk, resuming as often as the ceiling truncates it.
+
+        The provider reports WHY it stopped, and `length` — meaning it ran into the
+        output ceiling mid-sentence — is not an ending. Feeding the partial answer back
+        as an assistant turn and asking it to carry on resumes mid-word cleanly.
+        """
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": SYSTEM_PROMPTS[lang]},
+            {"role": "user", "content": _user_prompt(chunk, part, total)},
+        ]
+        rendered: list[str] = []
+
+        for attempt in range(MAX_CONTINUATIONS + 1):
+            payload = {
+                "model": self.config.model,
+                "messages": messages,
+                "stream": True,
+                # Lexicography is not a creative task; near-deterministic output also
+                # makes a cached translation reproducible if it ever needs regenerating.
+                "temperature": 0.2,
+                "max_tokens": MAX_OUTPUT_TOKENS,
+                "reasoning_effort": REASONING_EFFORT,
+            }
+            attempt_text: list[str] = []
+            finish: str | None = None
+            try:
+                async with client.stream(
+                    "POST",
+                    f"{self.config.base_url.rstrip('/')}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {self.config.api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                ) as response:
+                    if response.status_code != 200:
+                        body = (await response.aread()).decode("utf-8", "replace")[:400]
+                        raise TranslationError(
+                            f"provider returned {response.status_code}: {body}"
+                        )
+                    async for line in response.aiter_lines():
+                        piece, reason = _parse_sse_line(line)
+                        if reason:
+                            finish = reason
+                        if piece:
+                            attempt_text.append(piece)
+                            yield Delta(piece)
+            except httpx.HTTPError as exc:
+                raise TranslationError(f"could not reach the provider: {exc}") from exc
+
+            rendered.extend(attempt_text)
+            if finish != "length":
+                # `stop` is a real ending. An unknown or absent reason is treated as one
+                # too — inventing continuations for a provider we do not understand
+                # would duplicate text rather than complete it.
+                yield Completion(complete=True)
+                return
+            if not attempt_text:
+                # Truncated having produced nothing: continuing would loop forever.
+                break
+
+            messages = messages[:2] + [
+                {"role": "assistant", "content": "".join(rendered)},
+                {
+                    "role": "user",
+                    "content": (
+                        "Continue the translation from exactly where you stopped, "
+                        "mid-word if necessary. Do not repeat anything you have "
+                        "already written, and do not restate the entry or add a "
+                        "heading."
+                    ),
                 },
-                json=payload,
-            ) as response:
-                if response.status_code != 200:
-                    body = (await response.aread()).decode("utf-8", "replace")[:400]
-                    raise TranslationError(f"provider returned {response.status_code}: {body}")
-                async for line in response.aiter_lines():
-                    piece = _parse_sse_line(line)
-                    if piece:
-                        yield piece
-        except httpx.HTTPError as exc:
-            raise TranslationError(f"could not reach the provider: {exc}") from exc
+            ]
+
+        yield Completion(
+            complete=False,
+            detail=(
+                f"part {part} of {total} was still incomplete after "
+                f"{MAX_CONTINUATIONS} continuations"
+            ),
+        )
 
 
-def _parse_sse_line(line: str) -> str | None:
-    """Extract the content delta from one `data:` line, if it carries text."""
+def _parse_sse_line(line: str) -> tuple[str | None, str | None]:
+    """Return `(content_delta, finish_reason)` for one `data:` line.
+
+    The finish reason used to be discarded, which made `length` — the provider saying
+    it ran out of room mid-sentence — indistinguishable from `stop`. The truncated
+    text was then cached under a primary key that is never regenerated, so one
+    incomplete translation became permanent.
+    """
     line = line.strip()
     if not line.startswith("data:"):
-        return None
+        return None, None
     data = line[5:].strip()
     if not data or data == "[DONE]":
-        return None
+        return None, None
     try:
         event = json.loads(data)
     except json.JSONDecodeError:
-        return None
+        return None, None
     choices = event.get("choices") or []
     if not choices:
-        return None
+        return None, None
     delta = choices[0].get("delta") or {}
     content = delta.get("content")
-    return content if isinstance(content, str) and content else None
+    reason = choices[0].get("finish_reason")
+    return (
+        content if isinstance(content, str) and content else None,
+        reason if isinstance(reason, str) and reason else None,
+    )
 
 
 def join_stream(pieces: Iterable[str]) -> str:
